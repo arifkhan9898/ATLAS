@@ -45,6 +45,7 @@ from config.settings import (
     DHAKA_TZ,
     KLINE_INTERVAL,
     KLINE_SEED_LIMIT,
+    KLINE_SEED_LIMIT_BY_SYMBOL,
     SPARK_POINTS,
     STALE_SECONDS,
     WS_BACKOFF_BASE,
@@ -175,6 +176,15 @@ def retry_delay(attempt: int, base: float, cap: float) -> float:
     return min(cap, base * (2 ** attempt))
 
 
+def _seed_limit(symbol: str) -> int:
+    """Per-symbol kline window size (absent symbol → KLINE_SEED_LIMIT).
+
+    Drives BOTH the REST seed ``limit`` and the rolling deque ``maxlen``, so gold
+    (PAXG) can hold a longer, less-noisy window than BTC (T6). Pure.
+    """
+    return KLINE_SEED_LIMIT_BY_SYMBOL.get(symbol, KLINE_SEED_LIMIT)
+
+
 # ── Pure helper: rolling ATR distribution used for the percentile ────────────
 def _rolling_atr_series(klines: list[Kline], period: int) -> list[float]:
     """ATR sampled over each trailing (period+1)-candle window across history.
@@ -277,8 +287,10 @@ class PriceCollector:
 
     def __init__(self, symbols: list[str] | None = None) -> None:
         self._symbols: list[str] = symbols or [BTC_SYMBOL, XAU_SYMBOL]
+        # Per-symbol rolling window: gold holds a longer deque than BTC (T6).
         self._assets: dict[str, AssetState] = {
-            sym: AssetState(symbol=sym) for sym in self._symbols
+            sym: AssetState(symbol=sym, klines=deque(maxlen=_seed_limit(sym)))
+            for sym in self._symbols
         }
         self._attempt = 0       # current backoff attempt; reset on a sustained read
         self._stop = False      # set by stop() to break the reconnect loop
@@ -334,16 +346,17 @@ class PriceCollector:
                     logger.warning("Seed failed for %s: %s", symbol, exc)
 
     async def _seed_symbol(self, client, symbol: str, state: AssetState) -> None:
+        limit = _seed_limit(symbol)  # per-symbol window (gold = longer) — T6
         params = {
             "symbol": symbol,
             "interval": KLINE_INTERVAL,
-            "limit": KLINE_SEED_LIMIT,
+            "limit": limit,
         }
         resp = await client.get(BINANCE_REST_KLINES, params=params)
         resp.raise_for_status()
         rows = resp.json()
         state.klines = deque(
-            (_parse_rest_kline(r) for r in rows), maxlen=KLINE_SEED_LIMIT
+            (_parse_rest_kline(r) for r in rows), maxlen=limit
         )
         if state.klines:
             # Seed last_price from the most recent close until a live trade arrives.

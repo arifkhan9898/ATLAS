@@ -201,3 +201,26 @@ def test_rolling_atr_series_window_count():
     series = prices._rolling_atr_series(candles, 14)
     assert len(series) == 20 - 14
     assert all(v >= 0 for v in series)
+
+
+# ── T6: per-symbol seed/window size ──────────────────────────────────────────
+def test_seed_limit_defaults_and_gold_override():
+    # Absent / unknown symbol → the default; gold carries its longer override.
+    assert prices._seed_limit(settings.BTC_SYMBOL) == settings.KLINE_SEED_LIMIT
+    assert prices._seed_limit("UNKNOWN") == settings.KLINE_SEED_LIMIT
+    assert (
+        prices._seed_limit(settings.XAU_SYMBOL)
+        == settings.KLINE_SEED_LIMIT_BY_SYMBOL[settings.XAU_SYMBOL]
+    )
+    # Gold's window must be strictly longer than BTC's (the whole point of T6).
+    assert prices._seed_limit(settings.XAU_SYMBOL) > prices._seed_limit(settings.BTC_SYMBOL)
+
+
+def test_collector_uses_per_symbol_deque_maxlen():
+    # Construction is sync/offline — the rolling deques are sized per symbol.
+    c = prices.PriceCollector()
+    assert c._assets[settings.BTC_SYMBOL].klines.maxlen == settings.KLINE_SEED_LIMIT
+    assert (
+        c._assets[settings.XAU_SYMBOL].klines.maxlen
+        == settings.KLINE_SEED_LIMIT_BY_SYMBOL[settings.XAU_SYMBOL]
+    )

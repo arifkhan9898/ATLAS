@@ -105,6 +105,10 @@ TELEGRAM_TIMEOUT = 15      # httpx POST timeout for the Bot API (seconds)
 # Binance market-data plumbing. PAXGUSDT is the XAUUSD proxy (§2). All values are
 # named here so prices.py carries no magic numbers (§11).
 KLINE_SEED_LIMIT = 288     # 5m candles seeded via REST = 24h of history (288 * 5m)
+# Per-symbol window override (absent symbol → KLINE_SEED_LIMIT). PAXG's thin candles
+# make a 24h ATR/VWAP/percentile noisy, so gold holds a longer 48h window (576 * 5m)
+# to stabilise its rolling stats (T6). Binance REST klines cap is 1000, so 576 is fine.
+KLINE_SEED_LIMIT_BY_SYMBOL: dict[str, int] = {XAU_SYMBOL: 576}
 ATR_PERIOD = 14            # True-Range ATR lookback (candles)
 SPARK_POINTS = 10          # closes in the dashboard mini-sparkline (matches §5 mock)
 STALE_SECONDS = 45         # snapshot is_stale if no message within this many seconds.
