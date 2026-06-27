@@ -1,0 +1,243 @@
+"""ATLAS — central configuration (single source of truth).
+
+Per CLAUDE.md §11: every threshold, symbol, window, and secret used across the
+project lives here as a named constant. No magic numbers anywhere else.
+
+All times are Asia/Dhaka (UTC+6) — store internally as UTC, display as Dhaka
+(CLAUDE.md §2). Secrets load from .env via python-dotenv.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
+
+# ── Load .env ────────────────────────────────────────────────────────────────
+# .env lives in the project root (one level above config/). It is optional in
+# development; get_secret() warns for any *required* secret that is missing so
+# the system can degrade gracefully (CLAUDE.md §11) instead of crashing.
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(_PROJECT_ROOT / ".env")
+
+# ── Timezone (CLAUDE.md §2) ──────────────────────────────────────────────────
+DHAKA_TZ = "Asia/Dhaka"               # display tz; internal storage stays UTC
+
+# ── Symbols (CLAUDE.md §2, §6) ───────────────────────────────────────────────
+BTC_SYMBOL = "BTCUSDT"
+# PAXG (Pax Gold) is the XAUUSD proxy — we do NOT use MT5 (CLAUDE.md §2).
+XAU_SYMBOL = "PAXGUSDT"
+
+# ── Session windows (CLAUDE.md §7) ───────────────────────────────────────────
+# name -> (start "HH:MM", end "HH:MM", base_quality). Times are Dhaka (UTC+6).
+# base_quality is one of GREEN | YELLOW | RED; downgrades are applied in
+# session.py (news proximity, ATR spike, weekend) on top of these bases.
+SESSION_WINDOWS: dict[str, tuple[str, str, str]] = {
+    "Dead Zone":         ("00:00", "06:00", "RED"),
+    "Asia Open":         ("06:00", "09:00", "YELLOW"),
+    "Asia Momentum":     ("09:00", "11:00", "GREEN"),
+    "Asia Close":        ("11:00", "13:00", "YELLOW"),
+    "Pre-London":        ("13:00", "15:00", "YELLOW"),
+    "London Open":       ("15:00", "17:30", "GREEN"),
+    "London Core":       ("17:30", "19:30", "GREEN"),
+    "London/NY Overlap": ("19:30", "21:30", "GREEN"),
+    "NY Core":           ("21:30", "23:00", "YELLOW"),
+    "NY Close":          ("23:00", "00:00", "RED"),
+}
+
+# Valid session-quality values (used for validation across modules).
+SESSION_QUALITIES = ("GREEN", "YELLOW", "RED")
+
+# ── News timing windows in minutes (CLAUDE.md §5 stance logic, §7) ───────────
+STANDDOWN_MINUTES = 30      # Tier 1 within this many minutes  → STANDDOWN
+CAUTION_MINUTES = 90        # Tier 1 within this many minutes  → CAUTIOUS (reduce size)
+SESSION_RED_MINUTES = 45    # Tier 1 within this many minutes  → force session quality RED
+NEWS_MEDIUM_MINUTES = 240   # Tier 1 within this many minutes  → news_risk_level MEDIUM
+                            # (beyond this, and Tier 1 only this session, risk is LOW)
+
+# ── Bias thresholds (CLAUDE.md §5) ───────────────────────────────────────────
+BIAS_STRONG = 60           # bias_strength strictly above this = strong/actionable lean
+
+# ── Asset-bias signal weights & normalisation (CLAUDE.md §5 — Session 3) ──────
+# brain.compute_asset_bias blends four signals into a net score in [-1, +1].
+# The four WEIGHTS MUST total 1.0 so the weighted sum stays in range and
+# strength = round(|score| * 100) lands in 0–100.
+BIAS_WEIGHT_VWAP = 0.35        # VWAP position (price vs rolling VWAP)
+BIAS_WEIGHT_MOMENTUM = 0.25    # 1h price momentum
+BIAS_WEIGHT_TREND = 0.25       # 24h price trend
+BIAS_WEIGHT_CVD = 0.15         # order flow (CVD sign) — lighter confirmation vote
+# Each signal is normalised so the value below equals a full ±1 vote, then clamped.
+BIAS_VWAP_FULL_PCT = 1.0       # % away from VWAP that counts as a full ±1 vote
+BIAS_MOMENTUM_FULL_PCT = 1.0   # 1h % change that counts as a full ±1 vote
+BIAS_TREND_FULL_PCT = 3.0      # 24h % change that counts as a full ±1 vote
+BIAS_NEUTRAL_BAND = 20         # strength strictly below this = NEUTRAL (no clear lean)
+
+# ── Volatility (CLAUDE.md §7) ────────────────────────────────────────────────
+ATR_SPIKE_PERCENTILE = 80  # ATR percentile above this = volatility spike (downgrade)
+
+# ── News scoring (CLAUDE.md §8) ──────────────────────────────────────────────
+ALERT_SCORE_MIN = 4        # score >= this (out of 5) → immediate Telegram + Discord alert
+
+# ── Telegram / Morning Brief (CLAUDE.md §9 Type A — Session 4) ────────────────
+MORNING_BRIEF_HOUR = 6     # daily Morning Brief fires at this Dhaka hour…
+MORNING_BRIEF_MINUTE = 0   # …and this minute (06:00 Dhaka)
+POST_EVENT_BLACKOUT_MINUTES = 30  # blackout extends this many minutes AFTER an event
+                                  # (pre-event side reuses STANDDOWN_MINUTES = 30)
+TELEGRAM_API_BASE = "https://api.telegram.org"  # Bot API host (no trailing slash)
+
+# ── Price collector (CLAUDE.md §6, Session 2 — prices.py) ────────────────────
+# Binance market-data plumbing. PAXGUSDT is the XAUUSD proxy (§2). All values are
+# named here so prices.py carries no magic numbers (§11).
+KLINE_SEED_LIMIT = 288     # 5m candles seeded via REST = 24h of history (288 * 5m)
+ATR_PERIOD = 14            # True-Range ATR lookback (candles)
+SPARK_POINTS = 10          # closes in the dashboard mini-sparkline (matches §5 mock)
+STALE_SECONDS = 30         # snapshot is_stale if no message within this many seconds
+                           # (generous — PAXG trades less often than BTC)
+WS_BACKOFF_BASE = 1.0      # exponential reconnect backoff base (seconds)
+WS_BACKOFF_MAX = 60.0      # reconnect backoff ceiling (seconds)
+KLINE_INTERVAL = "5m"      # candle interval for both REST seed and WS stream
+BINANCE_WS_BASE = "wss://stream.binance.com:9443/stream"
+BINANCE_REST_KLINES = "https://api.binance.com/api/v3/klines"
+
+# ── Live economic calendar (CLAUDE.md §6, Session 5 — calendar.py) ────────────
+# CALENDAR_FEED_URL is the ONE external dependency this module adds. The
+# hardcoded config/events_2026.py fallback fully covers its absence — calendar.py
+# NEVER leaves ATLAS without a calendar (graceful degradation, CLAUDE.md §11).
+CALENDAR_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+CALENDAR_REFRESH_MINUTES = 30      # APScheduler re-fetch cadence (minutes)
+CALENDAR_COUNTRY_FILTER = "USD"    # ATLAS is US-macro focused for BTC/XAU (§6, §8)
+CALENDAR_MIN_EVENTS_SANITY = 3     # fewer live events than this → treat feed as failed
+CALENDAR_FETCH_TIMEOUT = 10        # httpx GET timeout for the feed (seconds)
+
+# ── Breaking-news monitor (CLAUDE.md §6 RSS, §9 Type C — Session 6) ───────────
+# RSS sources scanned for UNSCHEDULED high-impact headlines. Each is
+# (name, url, credibility_weight). A dead URL at runtime simply degrades to []
+# (the other feeds keep working — graceful degradation, CLAUDE.md §11).
+NEWS_FEEDS: list[tuple[str, str, float]] = [
+    # ── Macro / markets / geopolitics ──
+    # CNBC replaces the retired Reuters agency feed (its old URL now 404s). CNBC's
+    # Top News feed is reputable, free, frequently updated, and covers the same
+    # macro / markets / geopolitical territory ATLAS scans for (CLAUDE.md §6, §8).
+    ("CNBC",        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362", 0.95),
+    ("CNBC-Econ",   "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258", 0.95),  # macro/Fed
+    ("MarketWatch", "https://www.marketwatch.com/rss/topstories", 0.9),                                            # markets/geopolitics
+    # Reuters business-finance via the reutersbest.com republisher (reuters.com has
+    # no public RSS). Reputable content but it lags ~days, so the >60min age-guard
+    # seeds rather than alerts on most of it — breadth, not a breaking-news driver.
+    ("Reuters",     "https://reutersbest.com/topic/business-finance/feed/", 0.9),
+    # Investing.com markets wire — fresh broad markets/geopolitics breadth. Overlaps
+    # CNBC/MarketWatch somewhat; kept for redundancy + extra real-time surface area.
+    ("Investing",   "https://www.investing.com/rss/news.rss", 0.9),
+    # Federal Reserve monetary-policy press releases — the AUTHORITATIVE primary
+    # source for the FOMC statement (CLAUDE.md §8 Tier 1). Quiet most of the year
+    # (~8 FOMC events), so it usually seeds nothing; but the day it fires it carries
+    # the rate decision straight from the Fed, ahead of any reporter relay.
+    ("Fed",         "https://www.federalreserve.gov/feeds/press_monetary.xml", 0.95),
+    # ── Forex / commodities (gold) ──
+    # ForexLive rebranded to investinglive.com; point at the canonical domain
+    # directly rather than relying on the legacy forexlive.com 301 redirect.
+    ("ForexLive",   "https://investinglive.com/feed/news", 0.9),
+    # FXStreet — fast forex + COMMODITIES desk. Fills the macro-data-reaction gap and
+    # is the best free XAU/gold coverage available (no public Kitco RSS remains), so
+    # it doubles as the precious-metals eyes the system otherwise lacks (CLAUDE.md §8).
+    ("FXStreet",    "https://www.fxstreet.com/rss/news", 0.9),
+    # ── Crypto ──
+    ("CoinDesk",    "https://www.coindesk.com/arc/outboundfeeds/rss/", 0.85),
+    ("Cointelegraph", "https://cointelegraph.com/rss", 0.8),                                                       # crypto breadth
+]
+NEWS_POLL_SECONDS = 120            # monitor loop cadence (seconds)
+NEWS_DEDUP_TTL_MINUTES = 180       # recent-store retention = the dedup memory window
+NEWS_MAX_AGE_MINUTES = 60          # headlines older than this are SEEDED, never alerted
+NEWS_FETCH_TIMEOUT = 10            # httpx GET timeout per feed (seconds)
+DEDUP_SIMILARITY_THRESHOLD = 0.6   # Jaccard token-set >= this → same story (one alert)
+SOURCE_CREDIBILITY_DOCK = 0.8      # source_weight < this docks the keyword score one notch
+
+# Stopwords dropped during normalisation before dedup token-similarity. Kept SMALL
+# by design — they only shape dedup, never keyword tiering (which runs on raw text).
+NEWS_STOPWORDS: frozenset[str] = frozenset({
+    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "at", "by",
+    "as", "is", "are", "be", "with", "from", "after", "before", "amid", "over",
+    "into", "its", "it", "this", "that", "than", "new", "says", "say", "said",
+    "will", "has", "have", "up", "down",
+})
+
+# False-positive guard (CLAUDE.md §8 "war in price war"). A trigger word living
+# INSIDE one of these phrases is NOT the event, so the phrase is stripped before
+# keyword matching. Genuinely relevant compounds (trade war, tariff) are
+# deliberately NOT listed here — they MUST still score.
+NEWS_KEYWORD_EXCLUSIONS: dict[str, list[str]] = {
+    "war":    ["price war", "bidding war", "edit war", "star wars", "tug of war"],
+    "strike": ["strike a deal", "hunger strike", "on strike", "strike price"],
+    "hack":   ["life hack", "growth hack", "hackathon"],
+    "attack": ["attack ad", "heart attack", "panic attack"],
+}
+
+# ── Discord webhook (CLAUDE.md §9 — Session 6 mirror channel) ─────────────────
+DISCORD_TIMEOUT = 10               # httpx POST timeout for the webhook (seconds)
+DISCORD_COLOR_CRITICAL = 0xEF4444  # embed colour for a 5/5 (critical) alert — red
+DISCORD_COLOR_HIGH = 0xF97316      # embed colour for a 4/5 (high) alert — orange
+
+# ── API + WebSocket server / orchestration (CLAUDE.md §5/§6, Session 7 — api.py) ─
+# The single-process service: FastAPI exposes the shared AtlasState over HTTP and
+# pushes it over a WebSocket every STATE_REBUILD_SECONDS. main.py runs uvicorn
+# against API_HOST:API_PORT. The dashboard (Session 8) consumes /ws + /api/state.
+API_HOST = "127.0.0.1"
+API_PORT = 8000
+STATE_REBUILD_SECONDS = 30          # rebuild loop cadence — the single-writer heartbeat
+STARTUP_READY_TIMEOUT = 20          # max seconds to wait for the price collector to seed
+                                    # + go live before building the first state anyway
+NEWS_FEED_WINDOW_MINUTES = 180      # how far back dispatched breaking alerts surface on
+                                    # the dashboard "ACTIVE ALERTS" feed (rebuild merge)
+# Dashboard dev servers run on a different port (Vite 5173 / CRA 3000) — CORS must
+# allow them so the browser can reach the API + WebSocket (CLAUDE.md §6, Session 8).
+CORS_ORIGINS = [
+    "http://localhost:5173", "http://127.0.0.1:5173",
+    "http://localhost:3000", "http://127.0.0.1:3000",
+]
+
+# ── Event tier keyword families (CLAUDE.md §8) ───────────────────────────────
+# Lowercased keywords matched against event / headline text. calendar.py matches
+# them as substrings (scheduled-event titles); scorer.py matches them on WORD
+# BOUNDARIES (free-text breaking headlines). "rate cut" / "rate hike" are the
+# breaking-news Fed-action triggers — harmless to the calendar (no scheduled
+# title contains them; those resolve via "fomc" / "rate decision").
+TIER_1_KEYWORDS = [
+    "fomc", "cpi", "nfp", "non-farm", "nonfarm", "pce", "gdp advance",
+    "rate decision", "interest rate decision", "fed funds rate",
+    "rate cut", "rate hike",
+    "etf approval", "etf denial", "war", "attack", "invasion", "hack", "exploit",
+]
+TIER_2_KEYWORDS = [
+    "ppi", "adp", "dot plot", "treasury auction", "tariff", "tariffs",
+    "election", "powell", "fed speak", "fomc minutes",
+]
+TIER_3_KEYWORDS = [
+    "pmi", "jolts", "consumer confidence", "consumer sentiment",
+    "retail sales", "jobless claims", "housing starts", "durable goods",
+]
+
+# ── Secrets (loaded from environment — see .env.example) ─────────────────────
+# Secrets NOT in this set are treated as required, and get_secret() warns when
+# they are missing. FRED is optional enrichment only (CLAUDE.md §6).
+_OPTIONAL_SECRETS = {"FRED_API_KEY"}
+
+
+def get_secret(name: str) -> str | None:
+    """Read a secret from the environment.
+
+    Warns via logging (never print — CLAUDE.md §11) when a *required* secret is
+    missing, then returns None so callers can degrade gracefully.
+    """
+    value = os.getenv(name)
+    if not value and name not in _OPTIONAL_SECRETS:
+        logger.warning("Required secret %s is not set — check your .env file.", name)
+    return value
+
+
+TELEGRAM_BOT_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
+DISCORD_WEBHOOK_URL = get_secret("DISCORD_WEBHOOK_URL")
+FRED_API_KEY = get_secret("FRED_API_KEY")   # optional enrichment (CLAUDE.md §6)

@@ -1,0 +1,551 @@
+"""ATLAS Module 2 (Session 2) — Binance price collector for BTCUSDT + PAXGUSDT.
+
+Maintains rolling, per-asset market state matching the §5 "btc"/"xau" shape and
+survives disconnects without ever presenting frozen data as if it were live.
+
+PAXGUSDT is the XAUUSD proxy (CLAUDE.md §2 — we do NOT use MT5). All "XAU"/"gold"
+state in ATLAS resolves to PAXGUSDT data sourced here.
+
+Two layers, mirroring Session 1's purity discipline:
+
+  LAYER A — pure, synchronous, network-free computation functions. Fully unit
+            tested in tests/test_prices.py. No I/O, no clock, no globals.
+
+  LAYER B — the async ``PriceCollector``: owns the REST seed + the single combined
+            WebSocket connection for both symbols, routes messages, and calls the
+            Layer-A functions. Resilient: exponential backoff + RE-SEED on every
+            reconnect (so a stream gap never leaves a stale/corrupt rolling window),
+            and a per-asset staleness guard driven by last_message_time.
+
+THE CRITICAL CVD RULE (CLAUDE.md §2): Binance aggTrade field "m" IS is_buyer_maker.
+is_buyer_maker=True means the SELLER was the aggressor → NEGATIVE CVD delta. This
+is a hard rule across all of Arif's systems and is encoded once, in
+compute_cvd_delta. Never invert it.
+
+Run the live demo with:  python -m src.collectors.prices
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, tzinfo
+from typing import Deque
+
+import pytz
+
+from config.settings import (
+    ATR_PERIOD,
+    BINANCE_REST_KLINES,
+    BINANCE_WS_BASE,
+    BTC_SYMBOL,
+    DHAKA_TZ,
+    KLINE_INTERVAL,
+    KLINE_SEED_LIMIT,
+    SPARK_POINTS,
+    STALE_SECONDS,
+    WS_BACKOFF_BASE,
+    WS_BACKOFF_MAX,
+    XAU_SYMBOL,
+)
+
+logger = logging.getLogger(__name__)
+
+# A "kline" inside this module is a normalised dict with float OHLCV plus the
+# candle's open_time (ms) and whether it has closed. Both the REST seed rows and
+# the WS kline payloads are coerced into this single shape (see the parsers).
+Kline = dict
+
+# Candles 1h ago = 12 * 5m. change_1h compares against the close this many bars back.
+_BARS_PER_HOUR = 12
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER A — pure functions (no network, no clock; tested hard in test_prices.py)
+# ═════════════════════════════════════════════════════════════════════════════
+def compute_cvd_delta(quantity: float, is_buyer_maker: bool) -> float:
+    """Signed CVD contribution of a single trade (CLAUDE.md §2 — THE rule).
+
+    Binance's aggTrade ``m`` flag IS ``is_buyer_maker``:
+      • is_buyer_maker=True  → the buyer was the passive maker, so the SELLER was
+        the aggressor → selling pressure → NEGATIVE delta (-quantity).
+      • is_buyer_maker=False → the buyer was the aggressor → buying pressure →
+        POSITIVE delta (+quantity).
+
+    Never invert this. The running sum of these deltas is Cumulative Volume Delta.
+    """
+    return -quantity if is_buyer_maker else quantity
+
+
+def compute_atr(klines: list[Kline], period: int) -> float:
+    """Average True Range over the last ``period`` candles (simple mean of TRs).
+
+    True Range for candle i = max(high-low, |high-prev_close|, |low-prev_close|).
+    The first candle has no predecessor, so TRs are computed for candles 1..n-1
+    and the last ``period`` of them are averaged. With fewer than ``period`` TRs
+    available, every available TR is averaged (graceful early-startup behaviour).
+
+    This is the classic simple-average ATR (not Wilder's smoothing) — easy to hand
+    verify and sufficient for the percentile ranking the brain consumes. Returns
+    0.0 when fewer than two candles exist (no TR can be formed).
+    """
+    if period <= 0:
+        raise ValueError("period must be a positive integer")
+    if len(klines) < 2:
+        return 0.0
+    true_ranges: list[float] = []
+    for i in range(1, len(klines)):
+        high = klines[i]["high"]
+        low = klines[i]["low"]
+        prev_close = klines[i - 1]["close"]
+        true_ranges.append(
+            max(high - low, abs(high - prev_close), abs(low - prev_close))
+        )
+    window = true_ranges[-period:]
+    return sum(window) / len(window)
+
+
+def compute_atr_percentile(current_atr: float, atr_series: list[float]) -> float:
+    """Percentile rank (0–100) of ``current_atr`` within a trailing ATR series.
+
+    Uses the "mean" rank convention: values strictly below count fully, ties count
+    half. So a value above the whole series → 100, below the whole series → 0, and
+    the median → ~50. Returns 0.0 for an empty series (no distribution yet → treat
+    as calm so it never spuriously triggers a volatility downgrade upstream).
+    """
+    n = len(atr_series)
+    if n == 0:
+        return 0.0
+    below = sum(1 for v in atr_series if v < current_atr)
+    equal = sum(1 for v in atr_series if v == current_atr)
+    return (below + 0.5 * equal) / n * 100.0
+
+
+def compute_vwap(klines: list[Kline]) -> float:
+    """Volume-weighted average price over the held window.
+
+    Per-candle typical price (high+low+close)/3 weighted by that candle's volume.
+    Because the collector holds a rolling ~24h window (KLINE_SEED_LIMIT 5m bars),
+    this is effectively a rolling 24h-anchored VWAP. A true session-anchored VWAP
+    (reset at the Dhaka session open) is a later refinement. Returns 0.0 when there
+    is no volume / no candles (divide-by-zero guard).
+    """
+    if not klines:
+        return 0.0
+    weighted_sum = 0.0
+    total_volume = 0.0
+    for k in klines:
+        typical = (k["high"] + k["low"] + k["close"]) / 3.0
+        weighted_sum += typical * k["volume"]
+        total_volume += k["volume"]
+    if total_volume == 0:
+        return 0.0
+    return weighted_sum / total_volume
+
+
+def compute_change_pct(current: float, reference: float) -> float:
+    """Percent change from ``reference`` to ``current``: (cur-ref)/ref*100.
+
+    Guards divide-by-zero (reference == 0 → 0.0) for graceful degradation.
+    """
+    if reference == 0:
+        return 0.0
+    return (current - reference) / reference * 100.0
+
+
+def build_sparkline(klines: list[Kline], n: int) -> list[float]:
+    """Last ``n`` closes, oldest→newest, for the dashboard mini-chart.
+
+    Returns up to ``n`` points; if fewer than ``n`` candles are held it returns all
+    of them (still oldest→newest). Klines are stored chronologically, so order is
+    preserved without sorting.
+    """
+    return [k["close"] for k in klines[-n:]]
+
+
+def retry_delay(attempt: int, base: float, cap: float) -> float:
+    """Exponential backoff for reconnects: min(cap, base * 2**attempt).
+
+    attempt 0 → base; doubles each attempt; clamps at ``cap``. Pure, hence testable
+    without touching the socket.
+    """
+    return min(cap, base * (2 ** attempt))
+
+
+# ── Pure helper: rolling ATR distribution used for the percentile ────────────
+def _rolling_atr_series(klines: list[Kline], period: int) -> list[float]:
+    """ATR sampled over each trailing (period+1)-candle window across history.
+
+    Produces one ATR value per window position so compute_atr_percentile has a
+    real distribution to rank the current ATR against. Pure; no I/O.
+    """
+    series: list[float] = []
+    # Each window needs period+1 candles (period TRs). Slide it across the history.
+    for end in range(period, len(klines)):
+        window = klines[end - period : end + 1]
+        series.append(compute_atr(window, period))
+    return series
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER B — async PriceCollector (owns the connection; calls the pure funcs)
+# ═════════════════════════════════════════════════════════════════════════════
+def _dhaka_tz() -> tzinfo:
+    """Return the Asia/Dhaka tzinfo (pytz is bundled — Windows-safe)."""
+    return pytz.timezone(DHAKA_TZ)
+
+
+def _now_dhaka() -> datetime:
+    """Current Dhaka-aware time (CLAUDE.md §2 — always tz-aware)."""
+    return datetime.now(_dhaka_tz())
+
+
+def _parse_rest_kline(row: list) -> Kline:
+    """Normalise one Binance REST /api/v3/klines row into our Kline shape.
+
+    Row layout: [open_time, open, high, low, close, volume, close_time, ...].
+    REST rows are always finalised candles → closed=True.
+    """
+    return {
+        "open_time": int(row[0]),
+        "open": float(row[1]),
+        "high": float(row[2]),
+        "low": float(row[3]),
+        "close": float(row[4]),
+        "volume": float(row[5]),
+        "closed": True,
+    }
+
+
+def _parse_ws_kline(k: dict) -> Kline:
+    """Normalise a Binance WS kline payload (the inner ``k`` object) into a Kline."""
+    return {
+        "open_time": int(k["t"]),
+        "open": float(k["o"]),
+        "high": float(k["h"]),
+        "low": float(k["l"]),
+        "close": float(k["c"]),
+        "volume": float(k["v"]),
+        "closed": bool(k["x"]),
+    }
+
+
+def _upsert_kline(klines: Deque[Kline], kline: Kline) -> None:
+    """Insert or replace the latest candle by open_time.
+
+    Binance streams many updates for the in-progress candle (x=false) and a final
+    update on close (x=true), all sharing one open_time. We keep exactly one entry
+    per candle: replace the tail if open_time matches, else append. The deque's
+    maxlen drops the oldest candle automatically (the rolling-window invariant).
+    """
+    if klines and klines[-1]["open_time"] == kline["open_time"]:
+        klines[-1] = kline
+    else:
+        klines.append(kline)
+
+
+@dataclass
+class AssetState:
+    """Rolling per-asset state. ``klines`` is a bounded deque (~24h of 5m bars)."""
+
+    symbol: str
+    klines: Deque[Kline] = field(default_factory=lambda: deque(maxlen=KLINE_SEED_LIMIT))
+    last_price: float | None = None
+    cvd: float = 0.0
+    # Set on ANY message for this symbol (trade OR kline) and on a successful seed.
+    # Drives the staleness guard so quiet PAXG periods aren't falsely flagged: kline
+    # messages keep proving liveness even when no trade prints.
+    last_message_time: datetime | None = None
+
+
+class PriceCollector:
+    """Async collector for Binance BTCUSDT + PAXGUSDT over one combined stream.
+
+    Lifecycle:
+        collector = PriceCollector()
+        asyncio.create_task(collector.run())   # seeds, then maintains forever
+        snap = collector.snapshot(BTC_SYMBOL)   # sync, readable at any time
+        collector.stop()                        # request graceful shutdown
+
+    ``run`` seeds both symbols via REST (so 24h change and the ATR distribution are
+    available immediately), opens the combined WebSocket, and reconnects with
+    exponential backoff on any failure — RE-SEEDING before each resume.
+    """
+
+    def __init__(self, symbols: list[str] | None = None) -> None:
+        self._symbols: list[str] = symbols or [BTC_SYMBOL, XAU_SYMBOL]
+        self._assets: dict[str, AssetState] = {
+            sym: AssetState(symbol=sym) for sym in self._symbols
+        }
+        self._attempt = 0       # current backoff attempt; reset on a sustained read
+        self._stop = False      # set by stop() to break the reconnect loop
+
+    # ── Public control ───────────────────────────────────────────────────────
+    @property
+    def symbols(self) -> list[str]:
+        return list(self._symbols)
+
+    def stop(self) -> None:
+        """Request a graceful stop of the run loop (checked between reconnects)."""
+        self._stop = True
+
+    async def run(self) -> None:
+        """Seed + maintain the connection forever (until stop()).
+
+        Each iteration: (re)seed via REST, then consume the stream until it drops.
+        On drop, back off (retry_delay) and loop — the re-seed at the top of the
+        next iteration repairs any gap the outage left in the rolling windows.
+        """
+        while not self._stop:
+            try:
+                await self._seed_all()
+                await self._consume()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — resilience: never die on errors
+                logger.warning(
+                    "Price stream error (attempt %d): %s", self._attempt, exc
+                )
+            if self._stop:
+                break
+            delay = retry_delay(self._attempt, WS_BACKOFF_BASE, WS_BACKOFF_MAX)
+            self._attempt += 1
+            logger.warning("Reconnecting to Binance in %.1fs (re-seed first)…", delay)
+            await asyncio.sleep(delay)
+
+    # ── Seeding (REST) ───────────────────────────────────────────────────────
+    async def _seed_all(self) -> None:
+        """Seed every symbol's kline history via REST before opening the socket.
+
+        One symbol failing only degrades that symbol (its staleness guard will flag
+        it) — the other still seeds (CLAUDE.md §11 graceful degradation). httpx is
+        imported lazily so the pure layer carries no network dependency.
+        """
+        import httpx
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for symbol, state in self._assets.items():
+                try:
+                    await self._seed_symbol(client, symbol, state)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Seed failed for %s: %s", symbol, exc)
+
+    async def _seed_symbol(self, client, symbol: str, state: AssetState) -> None:
+        params = {
+            "symbol": symbol,
+            "interval": KLINE_INTERVAL,
+            "limit": KLINE_SEED_LIMIT,
+        }
+        resp = await client.get(BINANCE_REST_KLINES, params=params)
+        resp.raise_for_status()
+        rows = resp.json()
+        state.klines = deque(
+            (_parse_rest_kline(r) for r in rows), maxlen=KLINE_SEED_LIMIT
+        )
+        if state.klines:
+            # Seed last_price from the most recent close until a live trade arrives.
+            state.last_price = state.klines[-1]["close"]
+            # A successful seed is fresh data → proves liveness for the staleness guard.
+            state.last_message_time = _now_dhaka()
+        logger.info("Seeded %s with %d klines", symbol, len(state.klines))
+
+    # ── Streaming (WebSocket) ────────────────────────────────────────────────
+    def _stream_url(self) -> str:
+        """Build the combined-stream URL: <sym>@aggTrade/<sym>@kline_5m for each."""
+        parts: list[str] = []
+        for sym in self._symbols:
+            low = sym.lower()
+            parts.append(f"{low}@aggTrade")
+            parts.append(f"{low}@kline_{KLINE_INTERVAL}")
+        return f"{BINANCE_WS_BASE}?streams={'/'.join(parts)}"
+
+    async def _consume(self) -> None:
+        """Open the combined stream and process messages until it closes/errors.
+
+        Resets the backoff attempt to 0 after the first message of a fresh
+        connection (a sustained read proves the link is healthy). websockets is
+        imported lazily to keep the pure layer dependency-free.
+        """
+        import websockets
+
+        url = self._stream_url()
+        async with websockets.connect(url, ping_interval=20, ping_timeout=20) as ws:
+            logger.info("Connected to Binance combined stream: %s", ", ".join(self._symbols))
+            first = True
+            async for raw in ws:
+                self._handle_message(raw)
+                if first:
+                    self._attempt = 0  # sustained read → healthy → reset backoff
+                    first = False
+                if self._stop:
+                    break
+
+    def _handle_message(self, raw: str) -> None:
+        """Route one combined-stream frame to the trade/kline handler.
+
+        Graceful degradation (CLAUDE.md §11): a single malformed message for one
+        symbol is logged and dropped — it must never kill the consume loop.
+        """
+        try:
+            msg = json.loads(raw)
+            stream = msg.get("stream", "")
+            data = msg.get("data", {})
+            sym_part, sep, kind = stream.partition("@")
+            if not sep:
+                return  # not a combined-stream frame we recognise
+            state = self._assets.get(sym_part.upper())
+            if state is None:
+                return  # a symbol we don't track
+            if kind == "aggTrade":
+                self._on_trade(state, data)
+            elif kind.startswith("kline"):
+                self._on_kline(state, data)
+            else:
+                return
+            # ANY successfully handled message (trade OR kline) proves liveness.
+            state.last_message_time = _now_dhaka()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Dropped malformed price message: %s", exc)
+
+    def _on_trade(self, state: AssetState, data: dict) -> None:
+        """aggTrade → update last price and running CVD (the §2 rule)."""
+        price = float(data["p"])
+        quantity = float(data["q"])
+        is_buyer_maker = bool(data["m"])  # Binance "m" IS is_buyer_maker
+        state.last_price = price
+        state.cvd += compute_cvd_delta(quantity, is_buyer_maker)
+
+    def _on_kline(self, state: AssetState, data: dict) -> None:
+        """kline_5m update/close → upsert the rolling candle window.
+
+        ATR/VWAP/sparkline are recomputed lazily in snapshot() from this window, so
+        a read always reflects the latest candle without recomputing on every tick.
+        """
+        _upsert_kline(state.klines, _parse_ws_kline(data["k"]))
+
+    # ── Snapshot (sync, readable any time) ───────────────────────────────────
+    def snapshot(self, symbol: str) -> dict:
+        """Return the §5 per-asset price dict for ``symbol`` (computed on demand).
+
+        Shape (CLAUDE.md §5 core) plus two additive EXTENSIONS the brain/dashboard
+        genuinely need — flagged below; §5 stays canonical:
+            price, change_1h, change_24h, atr_pct, vwap, above_vwap, spark,
+            cvd        ← EXTENSION: running CVD, for Session 3 bias
+            is_stale   ← EXTENSION: staleness guard (never show frozen as live)
+            last_update← Dhaka-aware ISO timestamp of the last message/seed
+        """
+        state = self._assets[symbol]  # KeyError on an untracked symbol is intentional
+        klines = list(state.klines)
+        now = _now_dhaka()
+        is_stale = (
+            state.last_message_time is None
+            or (now - state.last_message_time).total_seconds() > STALE_SECONDS
+        )
+        last_update = (
+            state.last_message_time.isoformat()
+            if state.last_message_time is not None
+            else now.isoformat()
+        )
+
+        if not klines:
+            # No data yet (seed not done / failed) → degraded but well-formed snapshot.
+            return {
+                "price": state.last_price or 0.0,
+                "change_1h": 0.0,
+                "change_24h": 0.0,
+                "atr_pct": 0.0,
+                "vwap": 0.0,
+                "above_vwap": False,
+                "spark": [],
+                "cvd": state.cvd,
+                "is_stale": True,
+                "last_update": last_update,
+            }
+
+        current = state.last_price if state.last_price is not None else klines[-1]["close"]
+
+        # change_1h: vs the close 12 candles (1h) ago; fall back to oldest if short.
+        if len(klines) > _BARS_PER_HOUR:
+            ref_1h = klines[-(_BARS_PER_HOUR + 1)]["close"]
+        else:
+            ref_1h = klines[0]["close"]
+        change_1h = compute_change_pct(current, ref_1h)
+        # change_24h: vs the OPEN of the oldest held candle (~24h ago).
+        change_24h = compute_change_pct(current, klines[0]["open"])
+
+        atr = compute_atr(klines, ATR_PERIOD)
+        atr_pct = compute_atr_percentile(atr, _rolling_atr_series(klines, ATR_PERIOD))
+        vwap = compute_vwap(klines)
+
+        return {
+            "price": current,
+            "change_1h": change_1h,
+            "change_24h": change_24h,
+            "atr_pct": atr_pct,
+            "vwap": vwap,
+            "above_vwap": current > vwap,
+            "spark": build_sparkline(klines, SPARK_POINTS),
+            "cvd": state.cvd,            # EXTENSION (§5-additive)
+            "is_stale": is_stale,        # EXTENSION (§5-additive)
+            "last_update": last_update,  # Dhaka-aware ISO
+        }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Manual live demo:  python -m src.collectors.prices
+# ═════════════════════════════════════════════════════════════════════════════
+async def _demo() -> None:  # pragma: no cover — live network demo, not unit-tested
+    from datetime import timedelta
+
+    collector = PriceCollector()
+    task = asyncio.create_task(collector.run())
+
+    def _print_snaps(header: str) -> None:
+        print(f"\n=== {header} ===")
+        for sym in collector.symbols:
+            s = collector.snapshot(sym)
+            print(
+                f"{sym:9} price={s['price']:>12.4f}  "
+                f"1h={s['change_1h']:+6.2f}%  24h={s['change_24h']:+6.2f}%  "
+                f"atr_pct={s['atr_pct']:5.1f}  vwap={s['vwap']:>12.4f}  "
+                f"above_vwap={str(s['above_vwap']):5}  cvd={s['cvd']:+10.3f}  "
+                f"stale={s['is_stale']}  spark={[round(x, 2) for x in s['spark']]}"
+            )
+
+    try:
+        # Give run() time to seed + connect, then snapshot both symbols a few times.
+        await asyncio.sleep(8)
+        for i in range(4):
+            _print_snaps(f"snapshot #{i + 1} (live, ~{8 + i * 10}s)")
+            await asyncio.sleep(10)
+
+        # Staleness guard demo: push last_message_time well into the past → is_stale.
+        print("\n--- forcing staleness (last_message_time → past) ---")
+        for state in collector._assets.values():
+            state.last_message_time = _now_dhaka() - timedelta(seconds=STALE_SECONDS * 2)
+        _print_snaps("snapshot after forced staleness (expect stale=True)")
+    finally:
+        collector.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import sys
+
+    # Dhaka reasons / box-drawing are UTF-8; make Windows consoles safe.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):
+        pass
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s - %(message)s",
+    )
+    try:
+        asyncio.run(_demo())
+    except KeyboardInterrupt:
+        pass

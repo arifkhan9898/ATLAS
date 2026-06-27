@@ -1,0 +1,637 @@
+"""ATLAS Module 5 (Session 3) — the synthesizer / brain.
+
+This is the heart of the system (CLAUDE.md §5). It takes the current Dhaka-aware
+time plus both price snapshots and produces ONE complete, valid ``AtlasState``
+dict: the session slice + news risk + per-asset bias + the single overall stance
++ a contextual alert feed. The dashboard and every alert read from this object.
+
+ATLAS never executes trades (CLAUDE.md §2) — this module produces *advice* only.
+
+Two layers, mirroring the purity discipline of Sessions 1–2:
+
+  LAYER A — pure, synchronous, network-free, clock-free functions. Each takes its
+            inputs explicitly and is hammered in tests/test_brain.py:
+              • compute_asset_bias      — one snapshot → directional lean
+              • compute_news_risk_level — minutes/tier  → LOW…CRITICAL
+              • decide_stance           — the §5 stance ladder (priority order)
+              • build_active_alerts     — current conditions → alert feed
+
+  LAYER B — build_atlas_state(): orchestration only. It calls the deterministic
+            calendar + session modules and the Layer-A pure funcs with a fixed
+            ``now`` and the passed-in snapshots, then assembles the §5 dict. It is
+            still fully testable: feed it a fixed ``now`` and synthetic snapshots
+            and it touches no network and no wall clock.
+
+brain.py imports only from config + the calendar/session engine (CLAUDE.md §11):
+it never opens a socket itself — the live PriceCollector is wired in by the demo
+(and, later, main.py).
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, tzinfo
+
+import pytz
+
+from src.collectors.calendar import get_next_tier1_event
+from config.settings import (
+    ATR_SPIKE_PERCENTILE,
+    BIAS_NEUTRAL_BAND,
+    BIAS_STRONG,
+    BIAS_MOMENTUM_FULL_PCT,
+    BIAS_TREND_FULL_PCT,
+    BIAS_VWAP_FULL_PCT,
+    BIAS_WEIGHT_CVD,
+    BIAS_WEIGHT_MOMENTUM,
+    BIAS_WEIGHT_TREND,
+    BIAS_WEIGHT_VWAP,
+    CAUTION_MINUTES,
+    DHAKA_TZ,
+    NEWS_MEDIUM_MINUTES,
+    STANDDOWN_MINUTES,
+)
+from src.engine.session import get_session_state
+
+logger = logging.getLogger(__name__)
+
+# Magnitude below which a normalised signal is treated as "flat" and left out of
+# the human-readable bias reason (it still counts in the weighted score). 0.05 =
+# 5% of a full ±1 vote, i.e. ~0.05% from VWAP / 0.05% 1h move — genuinely flat.
+_SIGNAL_FLAT_EPS = 0.05
+
+# Bias label used as the "no lean" mid-state (kept in lockstep with §5 values).
+_NEUTRAL = "NEUTRAL"
+_BULLISH = "BULLISH"
+_BEARISH = "BEARISH"
+
+# Inflation prints whose hot read drives the CRITICAL §8 divergence (BTC↓ / XAU↑).
+_DIVERGENCE_KEYWORDS = ("cpi", "pce")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Time helpers (Dhaka-aware throughout — CLAUDE.md §2)
+# ═════════════════════════════════════════════════════════════════════════════
+def _dhaka_tz() -> tzinfo:
+    """Return the Asia/Dhaka tzinfo (pytz is bundled — Windows-safe)."""
+    return pytz.timezone(DHAKA_TZ)
+
+
+def _ensure_aware_dhaka(now: datetime) -> datetime:
+    """Coerce ``now`` to an aware datetime in Dhaka time.
+
+    Naive → assumed already Dhaka-local; aware → converted to Dhaka. Mirrors the
+    convention in events_2026.py / session.py so all modules agree (CLAUDE.md §2).
+    """
+    tz = _dhaka_tz()
+    if now.tzinfo is None:
+        return tz.localize(now)
+    return now.astimezone(tz)
+
+
+def _clamp(value: float, lo: float = -1.0, hi: float = 1.0) -> float:
+    """Clamp ``value`` into [lo, hi]."""
+    return max(lo, min(hi, value))
+
+
+def _sign(value: float) -> int:
+    """Sign of ``value`` as -1 / 0 / +1 (no float fuzz; exact-zero → 0)."""
+    return (value > 0) - (value < 0)
+
+
+def _fmt_countdown(minutes: int) -> str:
+    """Human countdown: 102 → '1h 42m', 42 → '42m', 0 → '0m'."""
+    minutes = max(0, minutes)
+    hours, mins = divmod(minutes, 60)
+    return f"{hours}h {mins}m" if hours else f"{mins}m"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER A — pure functions
+# ═════════════════════════════════════════════════════════════════════════════
+def compute_asset_bias(snapshot: dict) -> dict:
+    """Turn one price snapshot into a directional lean (CLAUDE.md §5).
+
+    Blends four weighted signals into a net score in [-1, +1]:
+      1. VWAP position — (price-vwap)/vwap as a %, normalised by BIAS_VWAP_FULL_PCT
+         and clamped to [-1, +1]. Above VWAP = bullish.
+      2. 1h momentum   — change_1h normalised by BIAS_MOMENTUM_FULL_PCT, clamped.
+      3. 24h trend     — change_24h normalised by BIAS_TREND_FULL_PCT, clamped.
+      4. Order flow    — SIGN of cvd only, a lighter {-1, 0, +1} confirmation vote.
+         NOTE: the CVD *scale* differs between BTC and PAXG (PAXG trades far less),
+         so v1 uses sign only. Magnitude normalisation (per-asset CVD scaling) is a
+         future refinement once we track each asset's CVD distribution.
+
+    Because the four weights total 1.0 and each signal is clamped to [-1, +1], the
+    weighted sum is already in [-1, +1]. strength = round(|score| * 100).
+      strength < BIAS_NEUTRAL_BAND → "NEUTRAL"; else score>0 → "BULLISH", <0 → "BEARISH".
+
+    Returns ``{"bias", "strength", "reason"}``. ``reason`` names the 2–3 signals
+    actually driving the lean, in plain English; if the snapshot is stale it ends
+    with the "(last known — data stale)" note so a frozen read is never trusted.
+    """
+    price = snapshot.get("price", 0.0)
+    vwap = snapshot.get("vwap", 0.0)
+    change_1h = snapshot.get("change_1h", 0.0)
+    change_24h = snapshot.get("change_24h", 0.0)
+    cvd = snapshot.get("cvd", 0.0)
+    is_stale = bool(snapshot.get("is_stale", False))
+
+    # Signal 1 — VWAP position (guard divide-by-zero → neutral on missing VWAP).
+    if vwap:
+        vwap_pct = (price - vwap) / vwap * 100.0
+        vwap_sig = _clamp(vwap_pct / BIAS_VWAP_FULL_PCT)
+    else:
+        vwap_sig = 0.0
+    # Signal 2 — 1h momentum (change_1h is already a percent).
+    mom_sig = _clamp(change_1h / BIAS_MOMENTUM_FULL_PCT)
+    # Signal 3 — 24h trend.
+    trend_sig = _clamp(change_24h / BIAS_TREND_FULL_PCT)
+    # Signal 4 — order flow: SIGN of CVD only in v1 (see note above).
+    flow_sig = _sign(cvd)
+
+    score = (
+        BIAS_WEIGHT_VWAP * vwap_sig
+        + BIAS_WEIGHT_MOMENTUM * mom_sig
+        + BIAS_WEIGHT_TREND * trend_sig
+        + BIAS_WEIGHT_CVD * flow_sig
+    )
+    strength = round(abs(score) * 100)
+
+    if strength < BIAS_NEUTRAL_BAND:
+        bias = _NEUTRAL
+    elif score > 0:
+        bias = _BULLISH
+    else:
+        bias = _BEARISH
+
+    reason = _bias_reason(
+        vwap_sig, mom_sig, trend_sig, flow_sig,
+        change_1h, change_24h,
+        is_neutral=(bias == _NEUTRAL),
+        is_stale=is_stale,
+    )
+    return {"bias": bias, "strength": strength, "reason": reason}
+
+
+def _bias_reason(
+    vwap_sig: float,
+    mom_sig: float,
+    trend_sig: float,
+    flow_sig: int,
+    change_1h: float,
+    change_24h: float,
+    is_neutral: bool,
+    is_stale: bool,
+) -> str:
+    """Plain-English reason naming the 2–3 signals that drive the bias.
+
+    Each signal contributes a fragment only when it is non-flat; fragments are
+    ranked by their absolute weighted contribution (so the dominant driver leads)
+    and the top three are joined. NEUTRAL appends "— no clear lean"; a stale
+    snapshot appends the stale note LAST (so reason.endswith() detects it).
+    """
+    fragments: list[tuple[float, str]] = []  # (abs weighted contribution, text)
+
+    if abs(vwap_sig) >= _SIGNAL_FLAT_EPS:
+        fragments.append(
+            (BIAS_WEIGHT_VWAP * abs(vwap_sig),
+             "Above VWAP" if vwap_sig > 0 else "Below VWAP")
+        )
+    if abs(mom_sig) >= _SIGNAL_FLAT_EPS:
+        fragments.append(
+            (BIAS_WEIGHT_MOMENTUM * abs(mom_sig), f"{change_1h:+.1f}% 1h momentum")
+        )
+    if abs(trend_sig) >= _SIGNAL_FLAT_EPS:
+        fragments.append(
+            (BIAS_WEIGHT_TREND * abs(trend_sig), f"{change_24h:+.1f}% 24h trend")
+        )
+    if flow_sig != 0:
+        fragments.append(
+            (BIAS_WEIGHT_CVD, "positive order flow" if flow_sig > 0 else "negative order flow")
+        )
+
+    fragments.sort(key=lambda f: f[0], reverse=True)
+    parts = [text for _contrib, text in fragments[:3]]
+
+    reason = ", ".join(parts) if parts else "flat across signals"
+    if is_neutral:
+        reason += " — no clear lean"
+    if is_stale:
+        reason += " (last known — data stale)"
+    return reason
+
+
+def compute_news_risk_level(minutes: int | None, tier: int | None) -> str:
+    """Map proximity to the next Tier 1 event onto a risk level (CLAUDE.md §5).
+
+    Returns "LOW" | "MEDIUM" | "HIGH" | "CRITICAL".
+      minutes <= STANDDOWN_MINUTES (30)     → "CRITICAL"
+      minutes <= CAUTION_MINUTES (90)       → "HIGH"
+      minutes <= NEWS_MEDIUM_MINUTES (240)  → "MEDIUM"
+      else / minutes None / not Tier 1      → "LOW"
+
+    NOTE: only Tier 1 events are surfaced this session (get_next_tier1_event);
+    multi-tier awareness (Tier 2/3 scaling the level) arrives in Session 5. A
+    non-Tier-1 ``tier`` is therefore treated as LOW here, defensively.
+    """
+    if minutes is None or tier != 1:
+        return "LOW"
+    if minutes <= STANDDOWN_MINUTES:
+        return "CRITICAL"
+    if minutes <= CAUTION_MINUTES:
+        return "HIGH"
+    if minutes <= NEWS_MEDIUM_MINUTES:
+        return "MEDIUM"
+    return "LOW"
+
+
+def decide_stance(
+    session_quality: str,
+    btc_bias_strength: int,
+    xau_bias_strength: int,
+    next_tier1_minutes: int | None,
+    atr_percentile: float | None,
+    any_stale: bool,
+) -> dict:
+    """Resolve the single overall stance (CLAUDE.md §5 logic, EXACT priority).
+
+    First match wins; the reason names the BINDING rule that fired:
+      1. Tier 1 <= STANDDOWN_MINUTES                  → STANDDOWN (news imminent)
+      2. session_quality == "RED"                     → STANDDOWN (dead/forced-red)
+      3. Tier 1 <= CAUTION_MINUTES                    → CAUTIOUS  (news approaching)
+      4. atr_percentile > ATR_SPIKE_PERCENTILE        → CAUTIOUS  (volatility spike)
+      5. any_stale                                    → CAUTIOUS  (can't confirm bias;
+                                                         blocks AGGRESSIVE, never
+                                                         escalates to STANDDOWN alone)
+      6. GREEN and max(strength) > BIAS_STRONG        → AGGRESSIVE (names the asset)
+      7. else                                         → CAUTIOUS
+
+    Returns ``{"stance", "stance_reason"}``.
+    """
+    # 1 — news imminent (hard standdown).
+    if next_tier1_minutes is not None and next_tier1_minutes <= STANDDOWN_MINUTES:
+        return {
+            "stance": "STANDDOWN",
+            "stance_reason": (
+                f"Tier 1 news in {_fmt_countdown(next_tier1_minutes)} "
+                f"(<= {STANDDOWN_MINUTES}m) — stand down, do not trade into it"
+            ),
+        }
+
+    # 2 — dead / forced-RED window.
+    if session_quality == "RED":
+        return {
+            "stance": "STANDDOWN",
+            "stance_reason": "Session quality RED — dead/illiquid window, stand aside",
+        }
+
+    # 3 — news approaching (reduce size).
+    if next_tier1_minutes is not None and next_tier1_minutes <= CAUTION_MINUTES:
+        return {
+            "stance": "CAUTIOUS",
+            "stance_reason": (
+                f"Tier 1 news in {_fmt_countdown(next_tier1_minutes)} "
+                f"(<= {CAUTION_MINUTES}m) — reduce size, prepare to flatten"
+            ),
+        }
+
+    # 4 — volatility spike.
+    if atr_percentile is not None and atr_percentile > ATR_SPIKE_PERCENTILE:
+        return {
+            "stance": "CAUTIOUS",
+            "stance_reason": (
+                f"ATR {atr_percentile:g}th pct (> {ATR_SPIKE_PERCENTILE}) "
+                "— volatility spike, trade cautiously"
+            ),
+        }
+
+    # 5 — stale data: can't confirm bias, so block AGGRESSIVE. Never a standalone
+    #     standdown (a quiet feed is not a market emergency) — CLAUDE.md §11.
+    if any_stale:
+        return {
+            "stance": "CAUTIOUS",
+            "stance_reason": "Price data stale — can't confirm bias, trade cautiously",
+        }
+
+    # 6 — clean GREEN window with a strong, actionable bias on at least one asset.
+    if session_quality == "GREEN" and max(btc_bias_strength, xau_bias_strength) > BIAS_STRONG:
+        strong = []
+        if btc_bias_strength > BIAS_STRONG:
+            strong.append(("BTC", btc_bias_strength))
+        if xau_bias_strength > BIAS_STRONG:
+            strong.append(("XAU", xau_bias_strength))
+        if len(strong) == 2:
+            label = f"BTC & XAU biases strong ({btc_bias_strength}/{xau_bias_strength})"
+        else:
+            name, strength = strong[0]
+            label = f"{name} bias strong ({strength})"
+        return {
+            "stance": "AGGRESSIVE",
+            "stance_reason": f"{label} — GREEN session, conditions favorable",
+        }
+
+    # 7 — default: tradeable but no strong edge.
+    if session_quality == "GREEN":
+        reason = (
+            f"GREEN session but bias only {max(btc_bias_strength, xau_bias_strength)} "
+            f"(<= {BIAS_STRONG}) — no strong edge, trade cautiously"
+        )
+    else:
+        reason = "Moderate session, no strong edge — trade cautiously"
+    return {"stance": "CAUTIOUS", "stance_reason": reason}
+
+
+def build_active_alerts(state_parts: dict) -> list[dict]:
+    """Derive the dashboard "ACTIVE ALERTS" feed from current conditions.
+
+    Each alert is ``{"type", "time", "msg"}`` where type ∈
+    {"WARNING", "INFO", "SUCCESS", "DANGER"} and ``time`` is the Dhaka HH:MM at
+    which the alert is raised (i.e. ``now``). Actual Telegram/Discord delivery is
+    Sessions 4/6 — here we only build the contextual feed.
+
+    Expected ``state_parts`` keys (all supplied by build_atlas_state):
+        now              — Dhaka-aware datetime (the evaluation moment)
+        session_name     — str
+        session_quality  — str
+        next_event_name  — str | None
+        next_event_minutes — int | None
+        next_event_tier  — int | None
+        btc_snapshot / xau_snapshot — the raw §5 price dicts
+        btc_bias / xau_bias — the compute_asset_bias() dicts
+        stance           — the decided stance string
+
+    Only alerts that are TRUE RIGHT NOW are emitted (no noise). Ordering reflects
+    urgency: DANGER → WARNING → SUCCESS → INFO.
+    """
+    now = _ensure_aware_dhaka(state_parts["now"])
+    now_hhmm = now.strftime("%H:%M")
+
+    btc_snap = state_parts["btc_snapshot"]
+    xau_snap = state_parts["xau_snapshot"]
+    btc_atr = btc_snap.get("atr_pct", 0.0)
+
+    name = state_parts.get("next_event_name")
+    minutes = state_parts.get("next_event_minutes")
+    tier = state_parts.get("next_event_tier")
+
+    danger: list[dict] = []
+    warning: list[dict] = []
+    success: list[dict] = []
+
+    # ── DANGER: stale price data (bias unreliable) — name the offending asset(s). ──
+    for label, snap in (("BTC", btc_snap), ("PAXG", xau_snap)):
+        if snap.get("is_stale"):
+            danger.append({
+                "type": "DANGER",
+                "time": now_hhmm,
+                "msg": f"{label} price data stale — bias unreliable, stand aside on it",
+            })
+
+    # ── WARNING: Tier 1 event approaching (within the caution window). ──
+    if tier == 1 and minutes is not None and minutes <= CAUTION_MINUTES:
+        standdown_dt = now + timedelta(minutes=max(0, minutes - STANDDOWN_MINUTES))
+        msg = (
+            f"{name} in {_fmt_countdown(minutes)} — flatten before "
+            f"standdown at {standdown_dt:%H:%M}"
+        )
+        # §8 CRITICAL divergence note for inflation prints (CPI/PCE).
+        lname = (name or "").lower()
+        if any(kw in lname for kw in _DIVERGENCE_KEYWORDS):
+            msg += " — hot print → BTC down / XAU up, watch the divergence"
+        warning.append({"type": "WARNING", "time": now_hhmm, "msg": msg})
+
+    # ── WARNING: ATR (volatility) spike on the dominant market (BTC). ──
+    if btc_atr > ATR_SPIKE_PERCENTILE:
+        warning.append({
+            "type": "WARNING",
+            "time": now_hhmm,
+            "msg": f"BTC ATR {btc_atr:.0f}th pct — volatility elevated, widen stops / reduce size",
+        })
+
+    # ── SUCCESS: clean GREEN window we're actually cleared to push (stance AGGRESSIVE). ──
+    if state_parts.get("stance") == "AGGRESSIVE":
+        btc_bias = state_parts["btc_bias"]
+        xau_bias = state_parts["xau_bias"]
+        if (
+            btc_bias["bias"] == xau_bias["bias"]
+            and btc_bias["bias"] != _NEUTRAL
+        ):
+            detail = f"BTC + XAU both {btc_bias['bias'].lower()}"
+        else:
+            lead = btc_bias if btc_bias["strength"] >= xau_bias["strength"] else xau_bias
+            asset = "BTC" if lead is btc_bias else "XAU"
+            detail = f"{asset} {lead['bias'].lower()} ({lead['strength']})"
+        success.append({
+            "type": "SUCCESS",
+            "time": now_hhmm,
+            "msg": f"{state_parts['session_name']} GREEN, {detail} — conditions favorable",
+        })
+
+    alerts = danger + warning + success
+
+    # ── INFO fallback: nothing notable — confirm a clean, tradeable structure. ──
+    # Emitted ONLY when no DANGER/WARNING/SUCCESS fired, so the feed is never empty
+    # yet never noisy.
+    if not alerts:
+        alerts.append({
+            "type": "INFO",
+            "time": now_hhmm,
+            "msg": f"BTC ATR {btc_atr:.0f}th pct — clean price structure, no headwinds",
+        })
+
+    return alerts
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER B — orchestration
+# ═════════════════════════════════════════════════════════════════════════════
+def build_atlas_state(
+    now: datetime,
+    btc_snapshot: dict,
+    xau_snapshot: dict,
+    dxy: float | None = None,
+    us10y: float | None = None,
+) -> dict:
+    """Assemble the full §5 ``AtlasState`` from the current time + both snapshots.
+
+    Deterministic given its inputs: it calls only the calendar (get_next_tier1_event)
+    + session engine + the Layer-A pure funcs, so a fixed ``now`` and synthetic
+    snapshots make it fully unit-testable without any network or wall clock.
+
+    Args:
+        now: Evaluation moment (naive → Dhaka-local; aware → converted to Dhaka).
+        btc_snapshot / xau_snapshot: §5 price dicts from PriceCollector.snapshot().
+        dxy / us10y: optional enrichment (CLAUDE.md §6) — None passes through.
+
+    Returns the canonical §5 AtlasState dict (schema kept stable).
+    """
+    dhaka_now = _ensure_aware_dhaka(now)
+
+    # 1 — next Tier 1 event + minutes until (None-safe: (None, None) when none left).
+    event, minutes = get_next_tier1_event(dhaka_now)
+
+    # 2 — session slice. BTC's atr_pct is the market-volatility proxy for the
+    #     session downgrade: BTC is the dominant, most-liquid market, so its ATR
+    #     best represents "is the market hot right now" for the whole desk.
+    btc_atr_pct = btc_snapshot.get("atr_pct")
+    sess = get_session_state(
+        dhaka_now,
+        next_tier1_minutes=minutes,
+        atr_percentile=btc_atr_pct,
+    )
+
+    # 3 — per-asset bias.
+    btc_bias = compute_asset_bias(btc_snapshot)
+    xau_bias = compute_asset_bias(xau_snapshot)
+
+    # 4 — news risk level (Tier 1 only this session — see compute_news_risk_level).
+    event_tier = event["tier"] if event else None
+    news_level = compute_news_risk_level(minutes, event_tier)
+
+    # 5 — single overall stance.
+    any_stale = bool(btc_snapshot.get("is_stale")) or bool(xau_snapshot.get("is_stale"))
+    stance = decide_stance(
+        session_quality=sess["session_quality"],
+        btc_bias_strength=btc_bias["strength"],
+        xau_bias_strength=xau_bias["strength"],
+        next_tier1_minutes=minutes,
+        atr_percentile=btc_atr_pct,
+        any_stale=any_stale,
+    )
+
+    # 6 — contextual alert feed.
+    next_event_name = event["name"] if event else None
+    alerts = build_active_alerts({
+        "now": dhaka_now,
+        "session_name": sess["session_name"],
+        "session_quality": sess["session_quality"],
+        "next_event_name": next_event_name,
+        "next_event_minutes": minutes,
+        "next_event_tier": event_tier,
+        "btc_snapshot": btc_snapshot,
+        "xau_snapshot": xau_snapshot,
+        "btc_bias": btc_bias,
+        "xau_bias": xau_bias,
+        "stance": stance["stance"],
+    })
+
+    standdown_active = stance["stance"] == "STANDDOWN"
+
+    # WARNING-level log when the desk is told to stand down or alerts fired (§11).
+    if standdown_active:
+        logger.warning("STANDDOWN — %s", stance["stance_reason"])
+    elif any(a["type"] in ("WARNING", "DANGER") for a in alerts):
+        logger.warning("Stance %s with %d active alert(s)", stance["stance"], len(alerts))
+    else:
+        logger.info("Stance %s — %s", stance["stance"], stance["stance_reason"])
+
+    # 7 — assemble the canonical §5 AtlasState.
+    return {
+        # ── Session ──
+        "session_name": sess["session_name"],
+        "session_quality": sess["session_quality"],
+        "session_quality_reason": sess["session_quality_reason"],
+
+        # ── News Risk ──
+        "news_risk_level": news_level,
+        "next_event_name": next_event_name,
+        "next_event_minutes": minutes,
+        "next_event_tier": event_tier,
+        "standdown_active": standdown_active,
+        "standdown_reason": stance["stance_reason"] if standdown_active else None,
+
+        # ── Asset Bias ──
+        "btc_bias": btc_bias["bias"],
+        "btc_bias_strength": btc_bias["strength"],
+        "btc_bias_reason": btc_bias["reason"],
+        "xau_bias": xau_bias["bias"],
+        "xau_bias_strength": xau_bias["strength"],
+        "xau_bias_reason": xau_bias["reason"],
+
+        # ── Live prices (dashboard reads these raw snapshots directly) ──
+        "btc": btc_snapshot,
+        "xau": xau_snapshot,
+        "dxy": dxy,        # optional enrichment (CLAUDE.md §6) — None allowed
+        "us10y": us10y,    # optional enrichment (CLAUDE.md §6) — None allowed
+
+        # ── Overall Stance ──
+        "stance": stance["stance"],
+        "stance_reason": stance["stance_reason"],
+
+        # ── Alerts ──
+        "active_alerts": alerts,
+
+        "last_updated": dhaka_now.isoformat(),
+    }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Manual integration demo:  python -m src.engine.brain
+# ═════════════════════════════════════════════════════════════════════════════
+async def _demo() -> None:  # pragma: no cover — live network demo, not unit-tested
+    """Run the WHOLE stack end-to-end once: real prices → real AtlasState.
+
+    Starts the Session 2 PriceCollector, lets it seed + connect (~20s), then calls
+    build_atlas_state() with LIVE snapshots and the current Dhaka time and
+    pretty-prints the full §5 object. This is the first time every module runs
+    together — it should read like the dashboard mock.
+    """
+    import asyncio
+    import json
+
+    from src.collectors.prices import PriceCollector
+    from config.settings import BTC_SYMBOL, XAU_SYMBOL
+
+    collector = PriceCollector()
+    task = asyncio.create_task(collector.run())
+    try:
+        print("Seeding + connecting to Binance (~20s)…")
+        await asyncio.sleep(20)
+
+        now = datetime.now(_dhaka_tz())
+        state = build_atlas_state(
+            now=now,
+            btc_snapshot=collector.snapshot(BTC_SYMBOL),
+            xau_snapshot=collector.snapshot(XAU_SYMBOL),
+        )
+
+        print(f"\n=== ATLAS STATE @ {now:%Y-%m-%d %H:%M:%S} Dhaka ===\n")
+        print(json.dumps(state, indent=2, ensure_ascii=False))
+
+        # A compact human read-out (the dashboard "cockpit" line).
+        print("\n--- cockpit ---")
+        print(f"SESSION : {state['session_name']} [{state['session_quality']}] — {state['session_quality_reason']}")
+        print(f"NEWS    : {state['news_risk_level']}  next: {state['next_event_name']} "
+              f"({state['next_event_minutes']}m, tier {state['next_event_tier']})")
+        print(f"BTC     : {state['btc_bias']} {state['btc_bias_strength']} — {state['btc_bias_reason']}")
+        print(f"XAU     : {state['xau_bias']} {state['xau_bias_strength']} — {state['xau_bias_reason']}")
+        print(f"STANCE  : {state['stance']} — {state['stance_reason']}")
+        print("ALERTS  :")
+        for a in state["active_alerts"]:
+            print(f"   [{a['type']:7}] {a['time']}  {a['msg']}")
+    finally:
+        collector.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import asyncio
+    import sys
+
+    # Dhaka reasons carry em-dashes / arrows; make Windows consoles UTF-8 safe.
+    # Reconfigure stderr too — the INFO/WARNING stance log lines also carry them.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s - %(message)s",
+    )
+    try:
+        asyncio.run(_demo())
+    except KeyboardInterrupt:
+        pass

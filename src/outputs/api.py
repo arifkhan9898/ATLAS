@@ -1,0 +1,675 @@
+"""ATLAS Module 6 (Session 7) — FastAPI + WebSocket server + orchestration.
+
+This is where the six independently-proven modules become ONE running service: a
+single asyncio process that concurrently runs the price WebSocket, the breaking-news
+poll loop, the calendar refresh, and the morning-brief scheduler — all feeding ONE
+shared ``AtlasState`` that FastAPI exposes over HTTP (JSON) and pushes over a
+WebSocket every STATE_REBUILD_SECONDS. ``src/main.py`` launches it.
+
+THE SINGLE-WRITER MODEL (the core correctness idea):
+  • The price collector is the ONLY writer of its AssetState (Session 2).
+  • The news monitor is the ONLY writer of its recent-store (Session 6).
+  • ONE rebuild loop is the ONLY writer of the shared AtlasState: it READS the
+    collectors via their sync interfaces, calls build_atlas_state (Session 3) to
+    produce a COMPLETE new dict, and assigns it to the StateHolder in a single
+    reference swap. Readers (HTTP GET, WS broadcast) only ever READ the holder.
+  • Atomic reference assignment under asyncio means readers always see a whole dict.
+    The held dict is NEVER mutated in place — always build new, then swap.
+
+Two layers, same discipline as Sessions 1–6:
+
+  LAYER A — pure / in-process helpers (StateHolder, ConnectionManager,
+            assemble_health, the alert merge, readiness check). No network, no
+            running server — hammered in tests/test_api.py.
+
+  LAYER B — the FastAPI app: lifespan orchestration (startup ordering + clean
+            lifecycle), the rebuild+broadcast heartbeat, and the routes. Tested
+            in-process with FastAPI's TestClient (no real network/sockets).
+
+ATLAS never executes trades (CLAUDE.md §2) — this serves *advice* only.
+
+Run the whole service with:  python -m src.main
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from datetime import datetime, tzinfo
+from pathlib import Path
+
+import pytz
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from config.settings import (
+    BTC_SYMBOL,
+    CORS_ORIGINS,
+    DHAKA_TZ,
+    NEWS_FEED_WINDOW_MINUTES,
+    NEWS_POLL_SECONDS,
+    STARTUP_READY_TIMEOUT,
+    STATE_REBUILD_SECONDS,
+    XAU_SYMBOL,
+)
+from src.collectors.calendar import (
+    get_calendar_source,
+    get_events_for_day,
+    refresh_calendar,
+    schedule_calendar_refresh,
+)
+from src.collectors.news import (
+    get_feed_status,
+    get_recent_alerts,
+    poll_once,
+)
+from src.collectors.prices import PriceCollector
+from src.engine.brain import build_atlas_state
+from src.engine.session import get_day_schedule
+from src.outputs.telegram import schedule_morning_brief
+
+logger = logging.getLogger(__name__)
+
+# Built dashboard (Session 8). ``dashboard/dist`` exists only after ``npm run build``.
+# When present, FastAPI serves the cockpit at "/" so the whole system runs from ONE
+# process (python -m src.main). When absent (dev, or before a build), "/" falls back
+# to the JSON index and the dashboard is run separately via Vite (:5173).
+# api.py is src/outputs/api.py → parents[2] is the project root.
+_DIST_DIR = Path(__file__).resolve().parents[2] / "dashboard" / "dist"
+_DIST_INDEX = _DIST_DIR / "index.html"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Time helpers (Dhaka-aware throughout — CLAUDE.md §2; mirror the other modules)
+# ═════════════════════════════════════════════════════════════════════════════
+def _dhaka_tz() -> tzinfo:
+    """Return the Asia/Dhaka tzinfo (pytz is bundled — Windows-safe)."""
+    return pytz.timezone(DHAKA_TZ)
+
+
+def _now_dhaka() -> datetime:
+    """Current Dhaka-aware time (CLAUDE.md §2 — always tz-aware)."""
+    return datetime.now(_dhaka_tz())
+
+
+def _ensure_aware_dhaka(now: datetime) -> datetime:
+    """Coerce ``now`` to an aware datetime in Dhaka time (naive → Dhaka-local)."""
+    tz = _dhaka_tz()
+    if now.tzinfo is None:
+        return tz.localize(now)
+    return now.astimezone(tz)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER A — pure / in-process helpers (no network, no running server; tested hard)
+# ═════════════════════════════════════════════════════════════════════════════
+class StateHolder:
+    """Holds the latest AtlasState behind the single-writer reference swap.
+
+    Only the rebuild loop calls ``set``; every reader calls ``get``. There is no
+    in-place mutation anywhere — a new complete dict is built and the reference is
+    swapped atomically, so a reader always observes a whole, self-consistent state.
+    """
+
+    def __init__(self) -> None:
+        self._state: dict | None = None
+        self._last_set_at: datetime | None = None
+
+    def set(self, state: dict) -> None:
+        """Swap in a freshly-built AtlasState (single writer). Records the Dhaka time."""
+        self._state = state
+        self._last_set_at = _now_dhaka()
+
+    def get(self) -> dict | None:
+        """Return the current AtlasState (None until the first set())."""
+        return self._state
+
+    @property
+    def last_set_at(self) -> datetime | None:
+        """Dhaka-aware moment the last rebuild landed (None until first set())."""
+        return self._last_set_at
+
+
+class ConnectionManager:
+    """Tracks active dashboard WebSocket clients and broadcasts state to them all.
+
+    A client disconnecting mid-broadcast must not break the loop or starve the other
+    clients, so ``broadcast`` isolates each send and prunes any client that errors.
+    ``connect``/``disconnect`` only touch the tracking list — the route owns the
+    accept()/close() handshake.
+    """
+
+    def __init__(self) -> None:
+        self._clients: list = []
+
+    def connect(self, websocket) -> None:
+        """Register an already-accepted client."""
+        self._clients.append(websocket)
+
+    def disconnect(self, websocket) -> None:
+        """Drop a client from tracking (idempotent — safe to call twice)."""
+        if websocket in self._clients:
+            self._clients.remove(websocket)
+
+    @property
+    def client_count(self) -> int:
+        """Number of currently-tracked clients."""
+        return len(self._clients)
+
+    async def broadcast(self, state: dict) -> None:
+        """Send ``state`` to every client; prune any that error mid-send.
+
+        Iterates a copy of the client list (so pruning during iteration is safe),
+        sends to each in isolation, and disconnects the failures AFTER the loop — one
+        dead client never blocks delivery to the healthy ones (CLAUDE.md §11).
+        """
+        dead: list = []
+        for websocket in list(self._clients):
+            try:
+                await websocket.send_json(state)
+            except Exception:  # noqa: BLE001 — a broken client must not stop the rest
+                dead.append(websocket)
+        for websocket in dead:
+            self.disconnect(websocket)
+
+
+def assemble_health(
+    btc_snap: dict,
+    xau_snap: dict,
+    calendar_source: str,
+    news_feed_status: dict,
+    last_state_at: datetime | None,
+    started_at: datetime | None,
+    now: datetime,
+    *,
+    dashboard_clients: int = 0,
+) -> dict:
+    """Pure operational-truth snapshot consumed by GET /api/health (CLAUDE.md §11).
+
+    "degraded" when ANY of these is true (else "ok"):
+      • a price snapshot is stale (frozen data must never read as healthy),
+      • the calendar is on the hardcoded fallback (live feed down/thin),
+      • any news feed is "down".
+
+    All timing math (uptime, seconds-since) is derived from the passed-in datetimes,
+    so the function is fully testable with synthetic inputs — no clock, no network.
+    ``dashboard_clients`` is filled by the caller (the route passes
+    manager.client_count); it defaults to 0 so unit tests need not supply it.
+    """
+    now = _ensure_aware_dhaka(now)
+
+    btc_stale = bool(btc_snap.get("is_stale", True))
+    xau_stale = bool(xau_snap.get("is_stale", True))
+    calendar_fallback = calendar_source == "fallback"
+    any_feed_down = any(status == "down" for status in news_feed_status.values())
+    degraded = btc_stale or xau_stale or calendar_fallback or any_feed_down
+
+    uptime_seconds = (
+        int((now - _ensure_aware_dhaka(started_at)).total_seconds())
+        if started_at is not None
+        else 0
+    )
+
+    if last_state_at is not None:
+        last_state_at = _ensure_aware_dhaka(last_state_at)
+        last_state_update = last_state_at.isoformat()
+        seconds_since_state_update = int((now - last_state_at).total_seconds())
+    else:
+        last_state_update = None
+        seconds_since_state_update = None
+
+    return {
+        "status": "degraded" if degraded else "ok",
+        "uptime_seconds": uptime_seconds,
+        "last_state_update": last_state_update,
+        "seconds_since_state_update": seconds_since_state_update,
+        "prices": {
+            "btc": {"price": btc_snap.get("price"), "is_stale": btc_stale},
+            "xau": {"price": xau_snap.get("price"), "is_stale": xau_stale},
+        },
+        "calendar_source": calendar_source,
+        "news_feeds": dict(news_feed_status),
+        "dashboard_clients": dashboard_clients,
+        "now": now.isoformat(),
+    }
+
+
+def _breaking_item_to_alert(item: dict) -> dict:
+    """Convert a dispatched breaking-news store item to a §5 ``{type, time, msg}`` alert.
+
+    A 5/5 critical maps to DANGER, otherwise WARNING (breaking news is always at
+    least a 4/5 — see ALERT_SCORE_MIN — so it never reads as INFO). The time is the
+    headline's Dhaka publish time (falling back to when it was seen).
+    """
+    score = int(item.get("score", 0))
+    headline = str(item.get("headline", "")).strip()
+    source = str(item.get("source", "?"))
+    when = item.get("published_dhaka") or item.get("seen_at")
+    time_str = when.strftime("%H:%M") if isinstance(when, datetime) else "--:--"
+    alert_type = "DANGER" if score >= 5 else "WARNING"
+    return {
+        "type": alert_type,
+        "time": time_str,
+        "msg": f"BREAKING [{score}/5] {headline} ({source})",
+    }
+
+
+def merge_breaking_alerts(brain_alerts: list[dict], breaking_items: list[dict]) -> list[dict]:
+    """Append live breaking-news alerts onto the brain's contextual feed (de-duped).
+
+    The dashboard feed should show BOTH brain.py's own contextual alerts AND the
+    real-time breaking-news alerts. brain.py stays untouched (CLAUDE.md §11) — this
+    merge happens HERE in the orchestrator. ``breaking_items`` arrives newest-first
+    from get_recent_alerts; each is converted and appended unless its ``msg`` already
+    appears (de-duplicated by msg), so nothing is shown twice.
+    """
+    merged = list(brain_alerts)
+    seen_msgs = {a.get("msg") for a in merged}
+    for item in breaking_items:
+        alert = _breaking_item_to_alert(item)
+        if alert["msg"] in seen_msgs:
+            continue
+        seen_msgs.add(alert["msg"])
+        merged.append(alert)
+    return merged
+
+
+def build_today_events(
+    events: list[dict], now: datetime, next_event_name: str | None
+) -> list[dict]:
+    """Transform calendar events into the dashboard's EventTimeline display shape.
+
+    A SLOW, structural dashboard piece (like day_schedule) attached additively in
+    the rebuild loop — brain.py stays pure (CLAUDE.md §11). Each ATLAS calendar
+    event (events_2026.py / live-enriched schema) collapses to the minimal display
+    dict the EventTimeline needs::
+
+        { name, time ("HH:MM" Dhaka), tier, btc_dir, xau_dir, status }
+
+    ``status`` is derived against ``now``:
+      • "done"     — the event's Dhaka datetime is at/before now (already released).
+      • "next"     — the soonest still-upcoming event whose name matches
+                     ``next_event_name`` (the Tier-1 the brain is counting down to).
+                     Only the FIRST match is flagged, so a duplicate name later in
+                     the day stays "upcoming".
+      • "upcoming" — every other still-future event.
+
+    ``events`` is expected time-sorted (get_events_for_day guarantees it), so the
+    first name match is also the soonest. None-safe: a missing direction falls back
+    to "mixed" (honest — the §8 enrichment claims no edge it doesn't have).
+    """
+    now = _ensure_aware_dhaka(now)
+    out: list[dict] = []
+    next_assigned = False
+    for ev in events:
+        dt = _ensure_aware_dhaka(datetime.fromisoformat(ev["datetime_dhaka"]))
+        if dt <= now:
+            status = "done"
+        elif (
+            not next_assigned
+            and next_event_name is not None
+            and ev.get("name") == next_event_name
+        ):
+            status = "next"
+            next_assigned = True
+        else:
+            status = "upcoming"
+        out.append(
+            {
+                "name": ev.get("name"),
+                "time": dt.strftime("%H:%M"),
+                "tier": ev.get("tier"),
+                "btc_dir": ev.get("btc_dir_if_hot", "mixed"),
+                "xau_dir": ev.get("xau_dir_if_hot", "mixed"),
+                "status": status,
+            }
+        )
+    return out
+
+
+def _both_symbols_ready(collector: PriceCollector) -> bool:
+    """True when BOTH symbols return a real (non-zero) price and are NOT stale."""
+    for symbol in (BTC_SYMBOL, XAU_SYMBOL):
+        try:
+            snap = collector.snapshot(symbol)
+        except KeyError:
+            return False
+        if not snap.get("price") or snap.get("is_stale"):
+            return False
+    return True
+
+
+async def wait_for_collector_ready(
+    collector: PriceCollector, timeout: float, *, poll_interval: float = 0.5
+) -> bool:
+    """Poll the collector until BOTH symbols are live, or ``timeout`` seconds elapse.
+
+    Returns True if both symbols reported a fresh price within the budget, else
+    False — the caller proceeds anyway (an honest first state flagged "stale" beats
+    hanging startup, CLAUDE.md §11). Uses the event loop's monotonic clock so it is
+    independent of the wall clock / timezone.
+    """
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if _both_symbols_ready(collector):
+            return True
+        await asyncio.sleep(poll_interval)
+    return _both_symbols_ready(collector)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER B — orchestration: the rebuild heartbeat + the background loops
+# ═════════════════════════════════════════════════════════════════════════════
+def _build_current_state(app: FastAPI) -> dict:
+    """Build ONE complete AtlasState from the live collectors + breaking-news feed.
+
+    The single point where a new state is assembled: read both snapshots, call
+    build_atlas_state (Session 3), then merge in the recent breaking-news alerts so
+    the dashboard feed carries them too (brain.py untouched). dxy/us10y stay None
+    this session — optional enrichment that the dashboard renders cleanly absent
+    (CLAUDE.md §6).
+    """
+    collector: PriceCollector = app.state.collector
+    now = _now_dhaka()
+    btc_snap = collector.snapshot(BTC_SYMBOL)
+    xau_snap = collector.snapshot(XAU_SYMBOL)
+    state = build_atlas_state(now, btc_snap, xau_snap, dxy=None, us10y=None)
+    breaking = get_recent_alerts(now, NEWS_FEED_WINDOW_MINUTES)
+    state["active_alerts"] = merge_breaking_alerts(state["active_alerts"], breaking)
+
+    # ── Additive dashboard enrichment (Session 8) ────────────────────────────
+    # The dashboard needs two SLOWER structural pieces the fast AtlasState omits:
+    # the full day's session windows and today's full event list. They're cheap,
+    # deterministic, and already imported — computed HERE in the orchestrator so
+    # brain.py stays pure (mirrors merge_breaking_alerts above, CLAUDE.md §11).
+    # Flagged extensions, like cvd/is_stale from Session 2. The "active" window and
+    # event statuses auto-advance every rebuild cycle — a free side effect.
+    state["day_schedule"] = get_day_schedule(now)
+    state["today_events"] = build_today_events(
+        get_events_for_day(now), now, state["next_event_name"]
+    )
+    return state
+
+
+async def _rebuild_loop(app: FastAPI) -> None:
+    """The heartbeat — the ONLY writer of the shared AtlasState.
+
+    Every STATE_REBUILD_SECONDS: build a COMPLETE new state, swap it into the holder
+    (single reference assignment), and broadcast it to every WS client. One bad cycle
+    is logged and skipped — it never kills the loop (CLAUDE.md §11). The first state
+    is built synchronously at startup, so this loop sleeps FIRST: the next update
+    lands one interval later, exactly what the dashboard expects as the heartbeat.
+    """
+    holder: StateHolder = app.state.holder
+    manager: ConnectionManager = app.state.manager
+    while True:
+        try:
+            await asyncio.sleep(STATE_REBUILD_SECONDS)
+            state = _build_current_state(app)
+            holder.set(state)              # single-writer swap — NEVER mutate in place
+            await manager.broadcast(state)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — one bad rebuild must not kill the heartbeat
+            logger.warning("rebuild cycle failed — continuing", exc_info=True)
+
+
+async def _news_monitor_loop() -> None:
+    """Periodic breaking-news polling (the store is silent-seeded once at startup).
+
+    Mirrors news.run_monitor's loop body WITHOUT its leading silent seed: the lifespan
+    already awaited poll_once(first_pass=True) synchronously (so the first state's feed
+    is warm), and re-seeding here would mean a redundant startup fetch. Each cycle is
+    failure-isolated — one bad poll is logged and the loop continues.
+    """
+    while True:
+        try:
+            await asyncio.sleep(NEWS_POLL_SECONDS)
+            fired = await poll_once(first_pass=False)
+            if fired:
+                logger.warning("news: %d breaking alert(s) dispatched this cycle", len(fired))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — one bad cycle must not kill the monitor
+            logger.warning("news: poll cycle error — continuing", exc_info=True)
+
+
+def _silence_benign_proactor_errors(loop, context) -> None:
+    """Swallow the benign Windows ProactorEventLoop connection-reset noise.
+
+    On Windows, when a browser abruptly drops a WS/HTTP connection (TCP RST — every
+    page reload, plus React StrictMode's mount/unmount/remount), asyncio's transport
+    calls ``socket.shutdown()`` on an already-closed socket and the *default* handler
+    logs a full "Exception in callback _call_connection_lost … ConnectionResetError:
+    [WinError 10054]" traceback. The connection is already gone, so it is harmless —
+    it escaped every app-level try/except precisely because it lives in asyncio's
+    transport-teardown callback, not our code.
+
+    Suppress ONLY ConnectionResetError; delegate everything else to the default
+    handler so genuine loop errors still surface. This changes no control flow — the
+    collector / news / WS paths log their own real failures independently.
+    """
+    exc = context.get("exception")
+    if isinstance(exc, ConnectionResetError):
+        return
+    loop.default_exception_handler(context)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Own every background task's lifecycle: ordered startup, clean shutdown.
+
+    STARTUP (before yield — the ORDER is the correctness): collector → ready-wait →
+    calendar refresh → silent news seed → FIRST state built synchronously → one shared
+    scheduler (calendar refresh + morning brief) → background loops (news + rebuild).
+    The server only starts accepting connections AFTER a valid state exists, so
+    /api/state and /ws never see None once it is up.
+
+    TEST MODE: when ``app.state.testing`` is set, the heavy live startup is skipped
+    entirely (no network) — tests pre-seed ``app.state.holder`` with a synthetic
+    AtlasState. The singletons + routes still work, so the in-process TestClient is
+    fully offline and deterministic.
+
+    SHUTDOWN (after yield): cancel every background task, stop the scheduler, stop the
+    collector, await the cancellations, and swallow CancelledError — nothing dangling.
+    """
+    # Singletons live on app.state — no module globals (CLAUDE.md §11). Tests may
+    # pre-attach a holder/manager/collector before entering the TestClient context.
+    if getattr(app.state, "holder", None) is None:
+        app.state.holder = StateHolder()
+    if getattr(app.state, "manager", None) is None:
+        app.state.manager = ConnectionManager()
+    app.state.started_at = _now_dhaka()
+    app.state.background_tasks = []
+    app.state.scheduler = None
+
+    # Quiet the benign Windows Proactor reset spam (page reloads / StrictMode churn)
+    # without hiding real loop errors. Harmless on non-Windows loops too.
+    with contextlib.suppress(RuntimeError):
+        asyncio.get_running_loop().set_exception_handler(_silence_benign_proactor_errors)
+
+    if getattr(app.state, "testing", False):
+        # Offline test path — pre-seeded holder, no network, no loops, no scheduler.
+        if getattr(app.state, "collector", None) is None:
+            app.state.collector = None
+        logger.info("ATLAS API in TEST mode — live startup skipped.")
+        yield
+        return
+
+    # ── 1–2. Collector: the ONLY writer of its AssetState; start streaming. ──
+    app.state.collector = PriceCollector()
+    collector_task = asyncio.create_task(app.state.collector.run(), name="atlas_prices")
+    app.state.background_tasks.append(collector_task)
+
+    # ── 3. Wait for both symbols live before building anything off a cold socket. ──
+    ready = await wait_for_collector_ready(app.state.collector, STARTUP_READY_TIMEOUT)
+    logger.info("Price collector ready=%s (BTC + PAXG seeded/live)", ready)
+
+    # ── 4. One calendar refresh so events are live before the first build. ──
+    source = await refresh_calendar(_now_dhaka())
+    logger.info("Calendar refreshed at startup — source=%s", source.upper())
+
+    # ── 5. Silent-seed the news store so poll one never alerts on the backlog and
+    #       the first state's breaking-news feed is warm (Session 6 guarantee). ──
+    await poll_once(first_pass=True)
+    logger.info("News store silent-seeded (0 alerts on the backlog).")
+
+    # ── 6. Build the FIRST AtlasState synchronously → /api/state & /ws never see None. ──
+    app.state.holder.set(_build_current_state(app))
+    logger.info("First AtlasState built — server ready to serve.")
+
+    # ── 7. ONE shared scheduler for BOTH periodic jobs (calendar + morning brief). ──
+    scheduler = schedule_calendar_refresh()              # fresh Dhaka-tz scheduler…
+    schedule_morning_brief(app.state.collector, scheduler)  # …both jobs on the same one
+    scheduler.start()
+    app.state.scheduler = scheduler
+    logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")
+
+    # ── 8. Remaining background loops (handles stored for clean shutdown). ──
+    app.state.background_tasks.append(
+        asyncio.create_task(_news_monitor_loop(), name="atlas_news")
+    )
+    app.state.background_tasks.append(
+        asyncio.create_task(_rebuild_loop(app), name="atlas_rebuild")
+    )
+    logger.info("Background loops running — news monitor + rebuild heartbeat.")
+
+    try:
+        yield  # ── 9. server now accepts connections ──
+    finally:
+        # ── 10. Clean shutdown: cancel tasks, stop scheduler, stop collector. ──
+        logger.info("ATLAS service shutting down — cancelling background tasks…")
+        if app.state.collector is not None:
+            app.state.collector.stop()
+        for task in app.state.background_tasks:
+            task.cancel()
+        if app.state.scheduler is not None:
+            with contextlib.suppress(Exception):
+                app.state.scheduler.shutdown(wait=False)
+        # Await every cancellation; swallow CancelledError + any teardown error.
+        await asyncio.gather(*app.state.background_tasks, return_exceptions=True)
+        logger.info("ATLAS service shutdown complete — no tasks left dangling.")
+
+
+def create_app() -> FastAPI:
+    """Construct the FastAPI app (routes + CORS + lifespan). Network-free at import.
+
+    A factory so tests get isolated instances and main.py gets the served app. The
+    lifespan does NOT run at construction — only when the app is actually served (or
+    entered via TestClient), so importing this module touches no network.
+    """
+    app = FastAPI(
+        title="ATLAS Trading Intelligence",
+        version="0.7.0",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # ── Routes ────────────────────────────────────────────────────────────────
+    @app.get("/")
+    async def root():
+        """Serve the built dashboard at "/" when present; else the JSON index.
+
+        One-command mode (Session 8): after ``npm run build`` produces
+        ``dashboard/dist``, the root returns the cockpit's index.html and the
+        static mount below serves its assets — so ``python -m src.main`` serves the
+        dashboard, the API, AND the WebSocket from one process. Without a build (dev
+        with Vite on :5173), the root stays the advisory JSON index.
+
+        Registered BEFORE the static mount, so this explicit route — and /api/*,
+        /ws — always take precedence over the catch-all StaticFiles mount.
+        """
+        if _DIST_INDEX.is_file():
+            return FileResponse(str(_DIST_INDEX))
+        return JSONResponse(
+            content={
+                "service": "ATLAS Trading Intelligence",
+                "advisory_only": True,  # ATLAS never executes trades (CLAUDE.md §2)
+                "endpoints": {
+                    "state": "/api/state",
+                    "health": "/api/health",
+                    "websocket": "/ws",
+                },
+                "dashboard": "run `npm run build` in dashboard/ to serve it here, "
+                "or `npm run dev` for the Vite dev server (http://localhost:5173)",
+            }
+        )
+
+    @app.get("/api/state")
+    async def get_state(request: Request):
+        """The full §5 AtlasState as JSON. 503 only if somehow not warmed up yet."""
+        state = request.app.state.holder.get()
+        if state is None:
+            return JSONResponse(status_code=503, content={"status": "warming_up"})
+        return JSONResponse(content=state)
+
+    @app.get("/api/health")
+    async def get_health(request: Request):
+        """Operational truth: status, uptime, prices, calendar source, feed health."""
+        app_state = request.app.state
+        held = app_state.holder.get()
+        btc_snap = (held or {}).get("btc", {}) or {}
+        xau_snap = (held or {}).get("xau", {}) or {}
+        health = assemble_health(
+            btc_snap=btc_snap,
+            xau_snap=xau_snap,
+            calendar_source=get_calendar_source(),
+            news_feed_status=get_feed_status(),
+            last_state_at=app_state.holder.last_set_at,
+            started_at=getattr(app_state, "started_at", None),
+            now=_now_dhaka(),
+            dashboard_clients=app_state.manager.client_count,
+        )
+        return JSONResponse(content=health)
+
+    @app.websocket("/ws")
+    async def ws_endpoint(websocket: WebSocket) -> None:
+        """Read-only dashboard stream: send state on connect, then on every heartbeat.
+
+        On connect, immediately send the current state (don't make the client wait a
+        full cycle), then loop on receive to detect disconnect — the dashboard is
+        read-only, so incoming frames are ignored / keep-alive. One client dropping
+        never affects the others or the broadcast loop (the manager isolates sends).
+        """
+        manager: ConnectionManager = websocket.app.state.manager
+        holder: StateHolder = websocket.app.state.holder
+        await websocket.accept()
+        manager.connect(websocket)
+        try:
+            state = holder.get()
+            if state is not None:
+                await websocket.send_json(state)
+            while True:
+                # Block until the client sends (ignored) or disconnects.
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            manager.disconnect(websocket)
+        except Exception:  # noqa: BLE001 — any client-side error just prunes this one
+            manager.disconnect(websocket)
+            with contextlib.suppress(Exception):
+                await websocket.close()
+
+    # ── Static dashboard mount (Session 8) ──────────────────────────────────────
+    # Mounted LAST so the explicit /api/*, /ws, and "/" routes above win; this
+    # catch-all only serves the built dashboard's asset files (/assets/...). Guarded
+    # on dist/ existence so dev (no build) is unaffected — the API just serves JSON.
+    # html=True gives SPA-style index fallback for unknown sub-paths.
+    if _DIST_DIR.is_dir():
+        app.mount("/", StaticFiles(directory=str(_DIST_DIR), html=True), name="dashboard")
+        logger.info("Dashboard static mount active — serving %s at /", _DIST_DIR)
+
+    return app
+
+
+# Module-level app for uvicorn ("src.outputs.api:app") and main.py. Construction is
+# network-free; the lifespan runs only when the app is served.
+app = create_app()

@@ -1,0 +1,485 @@
+"""ATLAS Module 3 (Session 6) — breaking-news monitor (async fetch + recent-store).
+
+LAYER B of the breaking-news system. It polls the §6 RSS feeds, runs each headline
+through the pure scorer (Layer A — src/engine/scorer.py), suppresses noise and
+duplicates, and dispatches the few that matter (score >= ALERT_SCORE_MIN) as a §9
+Type C alert to BOTH Telegram (primary, reusing Session 4's sender) and Discord
+(mirror — src/outputs/discord.py).
+
+THE THREE HARD PROBLEMS — and where each is solved:
+
+  1. SILENT SEEDING (here). On the FIRST poll the store is empty, so EVERY current
+     headline looks "new". Dispatching them all would spam dozens of stale items.
+     ``poll_once(first_pass=True)`` records everything as seen but dispatches
+     NOTHING; only headlines that appear in LATER polls are genuinely new and
+     eligible to alert. Same discipline as seeding the price collector before
+     streaming (Session 2).
+
+  2. DEDUPLICATION (scorer.is_duplicate, applied here). The same story is reworded
+     across feeds — one alert, not three. The recent-store IS the dedup memory: a
+     new headline is checked against every norm currently held, and items added
+     earlier in the SAME poll are already in the store, so a cross-feed repeat in
+     one cycle collapses too.
+
+  3. FALSE POSITIVES (scorer.match_tier_keywords). Word boundaries + exclusion
+     phrases — owned by Layer A.
+
+THE RECENT-STORE is an in-memory list with a TTL of NEWS_DEDUP_TTL_MINUTES, pruned
+each poll. It serves BOTH dedup AND the dashboard read (get_recent_alerts, a forward
+seam for Sessions 7/8). CAVEAT: being in-memory, a process restart can re-alert the
+last few items once — persistent dedup is a future enhancement. brain.py stays
+untouched this session (no stance-wiring yet).
+
+Run the live monitor demo with:  python -m src.collectors.news
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone, tzinfo
+
+import pytz
+
+from config.settings import (
+    ALERT_SCORE_MIN,
+    DHAKA_TZ,
+    NEWS_DEDUP_TTL_MINUTES,
+    NEWS_FEEDS,
+    NEWS_FETCH_TIMEOUT,
+    NEWS_MAX_AGE_MINUTES,
+    NEWS_POLL_SECONDS,
+)
+from src.engine.scorer import (
+    infer_news_direction,
+    is_duplicate,
+    normalize_headline,
+    score_headline,
+)
+from src.outputs.discord import send_discord_alert
+from src.outputs.telegram import html_escape, send_telegram_message
+
+logger = logging.getLogger(__name__)
+
+# Polite UA — some RSS hosts 403 the default httpx agent.
+_USER_AGENT = "ATLAS/1.0 (+breaking-news monitor)"
+
+# Telegram Type C display vocab (CLAUDE.md §9 — arrows: bullish 📈/bearish 📉/mixed ➡️).
+_DIR_ARROW_WORD: dict[str, str] = {
+    "bullish": "📈 Bullish",
+    "bearish": "📉 Bearish",
+    "mixed": "➡️ Mixed",
+}
+_DIVIDER = "─" * 16  # Type C section rule (kept short — alerts are scannable)
+
+# ── The recent-store (in-memory; dedup memory AND the dashboard feed) ─────────
+# Each item:
+#   { norm, headline, link, source, score, tier, matched_keywords, direction,
+#     published_dhaka (aware dt), seen_at (aware dt), dispatched (bool) }
+_recent_store: list[dict] = []
+
+# ── Per-feed health (Session 7 operational-truth seam for GET /api/health) ─────
+# fetch_feed records each feed's last outcome here: "ok" on a 200 it could parse,
+# "down" on any failure (network / non-200 / parse). It NEVER changes fetch_feed's
+# behavior (still returns [] on failure) — it only exposes which feed is down so the
+# health endpoint can report honestly (CLAUDE.md §11). "unknown" until first polled.
+_feed_status: dict[str, str] = {name: "unknown" for name, _url, _weight in NEWS_FEEDS}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Time helpers (Dhaka-aware throughout — CLAUDE.md §2; mirror calendar.py)
+# ═════════════════════════════════════════════════════════════════════════════
+def _dhaka_tz() -> tzinfo:
+    """Return the Asia/Dhaka tzinfo (pytz is bundled — Windows-safe)."""
+    return pytz.timezone(DHAKA_TZ)
+
+
+def _now_dhaka() -> datetime:
+    """Current Dhaka-aware time (CLAUDE.md §2 — always tz-aware)."""
+    return datetime.now(_dhaka_tz())
+
+
+def _ensure_aware_dhaka(now: datetime) -> datetime:
+    """Coerce ``now`` to an aware datetime in Dhaka time (naive → Dhaka-local)."""
+    tz = _dhaka_tz()
+    if now.tzinfo is None:
+        return tz.localize(now)
+    return now.astimezone(tz)
+
+
+def _entry_published_dhaka(entry, now: datetime) -> datetime:
+    """Dhaka-aware publish time of a feed entry; ``now`` when the feed omits one.
+
+    feedparser exposes ``published_parsed`` / ``updated_parsed`` as a UTC
+    ``time.struct_time``. We build the UTC datetime from its first six fields and
+    convert to Dhaka — no stdlib ``calendar`` import (which would be confusing next
+    to our sibling ``calendar.py``) and no local-time ``mktime`` pitfall.
+    """
+    struct = entry.get("published_parsed") or entry.get("updated_parsed")
+    if struct is not None:
+        try:
+            dt_utc = datetime(*struct[:6], tzinfo=timezone.utc)
+            return dt_utc.astimezone(_dhaka_tz())
+        except (TypeError, ValueError):
+            return now
+    return now
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Fetch (one feed → normalised entries; never raises)
+# ═════════════════════════════════════════════════════════════════════════════
+async def fetch_feed(name: str, url: str, weight: float) -> list[dict]:
+    """Fetch + parse ONE RSS/Atom feed into normalised entry dicts. Never raises.
+
+    httpx GETs the bytes (so the event loop isn't blocked on the socket), then
+    feedparser parses them (robust across RSS/Atom/malformed variants). ANY failure
+    — network, non-200, parse error, empty — logs a WARNING and returns [] so one
+    dead feed never stops the others (CLAUDE.md §11). Both deps are imported lazily,
+    keeping importers (and the test suite) free of a hard feedparser requirement.
+
+    Each entry: ``{ headline, link, published_dhaka, source, source_weight }``.
+    """
+    now = _now_dhaka()
+    try:
+        import httpx
+        import feedparser
+
+        async with httpx.AsyncClient(
+            timeout=NEWS_FETCH_TIMEOUT,
+            follow_redirects=True,
+            headers={"User-Agent": _USER_AGENT},
+        ) as client:
+            resp = await client.get(url)
+        if resp.status_code != 200:
+            logger.warning("news: feed %s returned HTTP %s — skipped", name, resp.status_code)
+            _feed_status[name] = "down"
+            return []
+        parsed = feedparser.parse(resp.content)
+    except Exception as exc:  # noqa: BLE001 — a dead feed must never sink the batch
+        logger.warning("news: feed %s fetch failed: %s", name, exc)
+        _feed_status[name] = "down"
+        return []
+
+    _feed_status[name] = "ok"  # responded + parsed (0 entries is still a live feed)
+
+    entries: list[dict] = []
+    for raw in getattr(parsed, "entries", []) or []:
+        try:
+            title = raw.get("title")
+            if not title:
+                continue
+            entries.append({
+                "headline": str(title).strip(),
+                "link": str(raw.get("link", "")),
+                "published_dhaka": _entry_published_dhaka(raw, now),
+                "source": name,
+                "source_weight": weight,
+            })
+        except Exception as exc:  # noqa: BLE001 — one bad entry never sinks the feed
+            logger.warning("news: %s skipped a malformed entry: %s", name, exc)
+    return entries
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Recent-store helpers
+# ═════════════════════════════════════════════════════════════════════════════
+def _prune_store(now: datetime) -> None:
+    """Drop store items older than the dedup TTL (in place)."""
+    cutoff = now - timedelta(minutes=NEWS_DEDUP_TTL_MINUTES)
+    _recent_store[:] = [it for it in _recent_store if it["seen_at"] >= cutoff]
+
+
+def _already_seen(norm: str) -> bool:
+    """True if a headline with this exact normalised form is already in the store."""
+    return any(it["norm"] == norm for it in _recent_store)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Poll (the heart — silent seed, dedup, age guard, gate, dispatch)
+# ═════════════════════════════════════════════════════════════════════════════
+async def poll_once(first_pass: bool) -> list[dict]:
+    """Fetch every feed concurrently, process oldest→newest, dispatch the eligible.
+
+    Per entry, in publish order:
+      • norm = normalize_headline(headline); skip empties.
+      • DEDUP: skip if already in the store (exact) or a near-duplicate of any held
+        headline. Items added earlier THIS poll are already in the store, so a
+        cross-feed repeat collapses to one.
+      • score + direction (pure Layer A), then RECORD in the store (dispatched=False).
+      • AGE GUARD: published older than NEWS_MAX_AGE_MINUTES → seeded, never alerted.
+      • first_pass → leave dispatched=False (SILENT SEED — never alert on poll one).
+      • else score >= ALERT_SCORE_MIN → dispatch to both channels, mark dispatched.
+
+    Returns the items dispatched THIS poll (drives the demo / the cycle log).
+    """
+    now = _now_dhaka()
+    _prune_store(now)
+
+    results = await asyncio.gather(
+        *[fetch_feed(name, url, weight) for name, url, weight in NEWS_FEEDS],
+        return_exceptions=True,
+    )
+    entries: list[dict] = []
+    for res in results:
+        if isinstance(res, Exception):
+            logger.warning("news: a feed task raised: %s", res)
+            continue
+        entries.extend(res)
+
+    # Oldest → newest so "first seen wins" is the earliest-published version.
+    entries.sort(key=lambda e: e["published_dhaka"])
+
+    dispatched: list[dict] = []
+    for entry in entries:
+        norm = normalize_headline(entry["headline"])
+        if not norm:
+            continue
+        if _already_seen(norm) or is_duplicate(norm, [it["norm"] for it in _recent_store]):
+            continue
+
+        scored = score_headline(entry["headline"], entry["source_weight"])
+        direction = infer_news_direction(entry["headline"])
+        item = {
+            "norm": norm,
+            "headline": entry["headline"],
+            "link": entry.get("link", ""),
+            "source": entry["source"],
+            "score": scored["score"],
+            "tier": scored["tier"],
+            "matched_keywords": scored["matched_keywords"],
+            "direction": direction,
+            "published_dhaka": entry["published_dhaka"],
+            "seen_at": now,
+            "dispatched": False,
+        }
+        _recent_store.append(item)  # recorded as SEEN regardless of what follows
+
+        age_minutes = (now - entry["published_dhaka"]).total_seconds() / 60.0
+        if age_minutes > NEWS_MAX_AGE_MINUTES:
+            continue  # stale headline (caught up on history) — seeded, never alerted
+        if first_pass:
+            continue  # SILENT SEED — poll one alerts on nothing
+        if scored["score"] >= ALERT_SCORE_MIN:
+            await dispatch_breaking_alert(item)
+            item["dispatched"] = True
+            dispatched.append(item)
+
+    return dispatched
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Dispatch (both channels, each already failure-isolated)
+# ═════════════════════════════════════════════════════════════════════════════
+async def dispatch_breaking_alert(item: dict) -> None:
+    """Send the §9 Type C alert to Telegram AND Discord concurrently.
+
+    Both senders never raise and are gathered with return_exceptions=True, so one
+    channel being down can't stop the other or the monitor. A WARNING is logged
+    when an alert fires (CLAUDE.md §11 — WARNING for alerts).
+    """
+    text = format_breaking_telegram(item)
+    await asyncio.gather(
+        send_telegram_message(text, label="breaking alert"),
+        send_discord_alert(item),
+        return_exceptions=True,
+    )
+    logger.warning(
+        "news: BREAKING dispatched [%d/5] %s", item["score"], item["headline"][:80]
+    )
+
+
+def _is_divergence(direction: dict) -> bool:
+    """True when BTC and XAU legs OPPOSE — the exploitable §8 divergence."""
+    return {direction.get("btc"), direction.get("xau")} == {"bullish", "bearish"}
+
+
+def _event_hhmm(item: dict) -> str:
+    """Dhaka HH:MM for the alert timestamp (publish time, falling back to seen)."""
+    when = item.get("published_dhaka") or item.get("seen_at")
+    return when.strftime("%H:%M") if isinstance(when, datetime) else "--:--"
+
+
+def format_breaking_telegram(item: dict) -> str:
+    """Render the §9 Type C breaking alert as a Telegram HTML message.
+
+    Dynamic text (headline, source, theme) is HTML-escaped (reusing Session 4's
+    html_escape). The impact bar is █×score + ░×(5-score); a "⚠ divergence" tag is
+    appended whenever BTC/XAU oppose, per §8. Closes with the standing rule: wait
+    for the 3rd candle, never chase the first spike.
+    """
+    headline = html_escape(item["headline"])
+    score = int(item["score"])
+    direction = item.get("direction", {})
+    theme = html_escape(direction.get("theme", "general"))
+    source = html_escape(str(item.get("source", "?")))
+    bar = "█" * score + "░" * (5 - score)
+
+    btc = _DIR_ARROW_WORD.get(direction.get("btc"), _DIR_ARROW_WORD["mixed"])
+    xau = _DIR_ARROW_WORD.get(direction.get("xau"), _DIR_ARROW_WORD["mixed"])
+    dxy = _DIR_ARROW_WORD.get(direction.get("dxy"), _DIR_ARROW_WORD["mixed"])
+
+    impact = f"Impact: {score}/5  {bar}   ({theme})"
+    if _is_divergence(direction):
+        impact += "  ⚠ divergence"
+
+    return "\n".join([
+        "🚨 <b>ATLAS BREAKING ALERT</b>",
+        headline,
+        _DIVIDER,
+        f"Source: {source} · {_event_hhmm(item)} Dhaka",
+        impact,
+        f"BTC {btc} · XAU {xau} · DXY {dxy}",
+        "⏱ Wait for the 3rd candle — don't chase the first spike.",
+    ])
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Monitor loop + dashboard read
+# ═════════════════════════════════════════════════════════════════════════════
+async def run_monitor() -> None:
+    """Silent-seed once, then poll forever every NEWS_POLL_SECONDS (prune each cycle).
+
+    The first poll seeds the store WITHOUT alerting (so the current backlog never
+    spams), then each subsequent poll alerts only genuinely new, fresh, high-score
+    headlines. Resilient: a single poll error is logged and the loop continues.
+    """
+    await poll_once(first_pass=True)
+    logger.info("news: seeded %d headlines (silent)", len(_recent_store))
+    while True:
+        await asyncio.sleep(NEWS_POLL_SECONDS)
+        try:
+            fired = await poll_once(first_pass=False)
+            if fired:
+                logger.warning("news: %d breaking alert(s) dispatched this cycle", len(fired))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — one bad cycle must not kill the monitor
+            logger.warning("news: poll cycle error: %s", exc)
+
+
+def get_recent_alerts(now: datetime, within_minutes: int) -> list[dict]:
+    """Recently-DISPATCHED store items within the window, newest first (SYNC).
+
+    The forward seam for Session 7's API / Session 8's dashboard "ACTIVE ALERTS"
+    feed. Seeded-but-undispatched items are excluded (they were never alerts).
+    ``now`` is coerced Dhaka-aware (naive → Dhaka-local).
+    """
+    now = _ensure_aware_dhaka(now)
+    cutoff = now - timedelta(minutes=within_minutes)
+    recent = [
+        it for it in _recent_store
+        if it.get("dispatched") and it["seen_at"] >= cutoff
+    ]
+    return sorted(recent, key=lambda it: it["seen_at"], reverse=True)
+
+
+def get_feed_status() -> dict[str, str]:
+    """Per-feed last-known health: ``{name: "ok" | "down" | "unknown"}`` (SYNC).
+
+    The Session 7 operational-truth seam consumed by GET /api/health (CLAUDE.md §11
+    graceful degradation — a dead Reuters feed shows as "down", not silently). A copy
+    so callers can't mutate the live tracker.
+    """
+    return dict(_feed_status)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Manual live demo:  python -m src.collectors.news
+# ═════════════════════════════════════════════════════════════════════════════
+def _print_store_table(header: str) -> None:  # pragma: no cover — demo only
+    """Print the current store as a scannable table (the verification read-out)."""
+    print(f"\n=== {header} ({len(_recent_store)} in store) ===")
+    if not _recent_store:
+        print("   (empty)")
+        return
+    print(f"   {'SCORE':5} {'TIER':4} {'DISP':4} {'THEME':14} {'SOURCE':9} HEADLINE")
+    for it in sorted(_recent_store, key=lambda x: x["seen_at"]):
+        theme = it["direction"].get("theme", "general")
+        disp = "YES" if it["dispatched"] else "—"
+        would = "←dispatch" if (it["score"] >= ALERT_SCORE_MIN) else ""
+        print(
+            f"   {it['score']}/5   T{it['tier']}   {disp:4} {theme:14.14} "
+            f"{it['source']:9.9} {it['headline'][:70]}  {would}"
+        )
+
+
+async def _demo() -> None:  # pragma: no cover — live network demo, not unit-tested
+    """Silent-seed against the REAL feeds, then run a couple of poll cycles.
+
+    Step 1 seeds (first_pass=True) and proves ZERO alerts fired. Steps 2–3 poll
+    again; in a live window almost nothing is genuinely new within seconds, so this
+    mostly demonstrates dedup/seed holding the line (no re-alert of the backlog).
+    To keep the demo from actually messaging Telegram/Discord, dispatch is swapped
+    for a print-only stub here — the REAL dual-channel send is exercised separately
+    below with one synthetic high-impact item (only if creds are present).
+    """
+    import src.collectors.news as self_mod
+
+    # Demo-only: count "would dispatch" without messaging anyone.
+    fired_log: list[dict] = []
+
+    async def _demo_dispatch(item: dict) -> None:
+        fired_log.append(item)
+        print(f"   >> WOULD DISPATCH [{item['score']}/5] {item['headline'][:80]}")
+
+    real_dispatch = self_mod.dispatch_breaking_alert
+    self_mod.dispatch_breaking_alert = _demo_dispatch  # type: ignore[assignment]
+    try:
+        print("Seeding against live RSS feeds (first pass — should alert on NOTHING)…")
+        seeded = await poll_once(first_pass=True)
+        print(f"seed dispatched: {len(seeded)} (expected 0)")
+        _print_store_table("after SILENT SEED")
+
+        for cycle in range(1, 3):
+            await asyncio.sleep(8)  # short demo gap (real cadence is NEWS_POLL_SECONDS)
+            fired = await poll_once(first_pass=False)
+            _print_store_table(f"after poll cycle #{cycle}")
+            print(f"   cycle #{cycle}: {len(fired)} new dispatch(es)")
+    finally:
+        self_mod.dispatch_breaking_alert = real_dispatch  # restore
+
+    # Optional REAL send of ONE synthetic item to prove both channels end-to-end.
+    print("\n=== synthetic high-impact item → REAL dual-channel send ===")
+    synthetic = {
+        "headline": "ATLAS TEST: Fed signals surprise rate cut as exchange hack drains funds",
+        "source": "ATLAS-Test",
+        "published_dhaka": _now_dhaka(),
+        "seen_at": _now_dhaka(),
+    }
+    synthetic["score"] = score_headline(synthetic["headline"], 1.0)["score"]
+    synthetic["tier"] = score_headline(synthetic["headline"], 1.0)["tier"]
+    synthetic["direction"] = infer_news_direction(synthetic["headline"])
+    print("\n--- rendered Telegram (HTML) ---")
+    print(format_breaking_telegram(synthetic))
+    print("\n--- rendered Discord embed ---")
+    import json
+
+    from src.outputs.discord import build_breaking_embed
+
+    print(json.dumps(build_breaking_embed(synthetic), indent=2, ensure_ascii=False))
+    print("\n--- sending for real (no-ops without creds) ---")
+    await dispatch_breaking_alert(synthetic)
+    print("done — check Telegram + Discord if creds are set.")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import sys
+
+    # Headlines / arrows / box-drawing are UTF-8 — make Windows consoles safe
+    # (stderr too, for the WARNING/INFO log lines).
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s - %(message)s",
+    )
+    # httpx logs each request URL at INFO; the Telegram URL embeds the bot token, so
+    # quiet httpx to keep the secret out of logs (mirrors telegram.py / calendar.py).
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    try:
+        asyncio.run(_demo())
+    except KeyboardInterrupt:
+        pass

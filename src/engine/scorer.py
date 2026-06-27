@@ -1,0 +1,255 @@
+"""ATLAS Module 6a (Session 6) — pure breaking-news scoring / dedup / direction.
+
+LAYER A of the breaking-news monitor: the side-effect-free brain that decides, for
+ONE free-text headline, how much it matters (1–5), which way it pushes BTC / XAU /
+DXY (the §8 encoding for free text), and whether it is a reworded duplicate of
+something already seen. No network, no clock, no globals — hammered in
+tests/test_scorer.py. The async fetch + monitor loop + recent-store live in
+``src/collectors/news.py`` (Layer B); webhook delivery in ``src/outputs/discord.py``.
+
+THE THREE HARD PROBLEMS this layer owns (the fetch is the easy part):
+
+  • DEDUPLICATION — the same story is reworded across CoinDesk / Reuters / ForexLive.
+    ``headline_similarity`` (Jaccard over normalised token SETS) + ``is_duplicate``
+    collapse them to one. Pure token overlap, no ML.
+
+  • FALSE POSITIVES — "war" in "price war", "hack" in "life hack", "strike" in
+    "strike a deal". ``match_tier_keywords`` matches on WORD BOUNDARIES and FIRST
+    strips any NEWS_KEYWORD_EXCLUSIONS phrase, so the inner trigger can't fire — while
+    genuinely relevant compounds ("trade war", "tariff") are left intact to score.
+
+  (Silent seeding — the first-poll "everything looks new" trap — is a Layer-B
+   concern: it lives in news.poll_once, not here.)
+
+NOTE the intentional parallel with calendar.py: there ``classify_tier`` had a
+``raw_impact`` rating from the feed to lean on; a breaking headline carries NO such
+rating, so ``match_tier_keywords`` is TEXT-ONLY. And where calendar framed direction
+as "if hot" (a scheduled event hasn't happened yet), a breaking headline STATES the
+event, so ``infer_news_direction`` maps the THEME straight to directions.
+"""
+from __future__ import annotations
+
+import re
+
+from config.settings import (
+    DEDUP_SIMILARITY_THRESHOLD,
+    NEWS_KEYWORD_EXCLUSIONS,
+    NEWS_STOPWORDS,
+    SOURCE_CREDIBILITY_DOCK,
+    TIER_1_KEYWORDS,
+    TIER_2_KEYWORDS,
+)
+
+# Direction vocabulary (kept in lockstep with §8 — three legal values per asset).
+_BULLISH = "bullish"
+_BEARISH = "bearish"
+_MIXED = "mixed"
+
+# Base score per tier (CLAUDE.md §8: Tier 1 RED, Tier 2 ORANGE, Tier 3 YELLOW).
+_TIER_BASE_SCORE: dict[int, int] = {1: 4, 2: 3, 3: 1}
+
+# ── §8 directional themes for FREE TEXT (the encoding the headline can't carry) ──
+# Each entry: (theme_label, keyword_phrases, (btc, xau, dxy)). FIRST match wins, so
+# ORDER IS PRECEDENCE. Two compound-word gotchas drive the ordering and are called
+# out below:
+#   • "trade war" contains "war" → the tariffs/trade-war theme is ranked ABOVE the
+#     generic war/military theme so a trade-war headline reads as USD-policy (BTC
+#     bullish), not a kinetic conflict.
+#   • "ceasefire in the war" contains "war" → ceasefire is ranked ABOVE war so the
+#     de-escalation (gold-bearish) read wins over the conflict (gold-bullish) read.
+# All phrases are full words/contiguous phrases so word-boundary (\b) matching is
+# exact — no partial-stem matching (which \b...\b would silently miss).
+_NEWS_THEMES: tuple[tuple[str, tuple[str, ...], tuple[str, str, str]], ...] = (
+    # 1 — dovish / easing: risk-on for BTC, USD weakens → gold up, DXY down.
+    ("rate cut",
+     ("rate cut", "rate cuts", "cut rates", "cuts rates", "rate reduction",
+      "rate reductions", "dovish", "easing", "slashes rates", "lowers rates",
+      "lower rates", "cuts interest"),
+     (_BULLISH, _BULLISH, _BEARISH)),
+    # 2 — hawkish / tightening: risk-off for BTC, USD strengthens → gold down, DXY up.
+    ("rate hike",
+     ("rate hike", "rate hikes", "hike rates", "hikes rates", "raises rates",
+      "raise rates", "hawkish", "tightening", "tighten", "higher for longer"),
+     (_BEARISH, _BEARISH, _BULLISH)),
+    # 3 — hot inflation: THE §8 divergence — BTC down WHILE gold (inflation hedge) up.
+    ("hot inflation",
+     ("hot inflation", "hot cpi", "cpi surge", "cpi surges", "inflation surge",
+      "inflation surges", "sticky inflation", "inflation accelerates",
+      "inflation accelerating", "cpi accelerates", "cpi jumps", "inflation jumps",
+      "inflation spikes", "cpi spikes", "hotter than expected",
+      "hotter-than-expected"),
+     (_BEARISH, _BULLISH, _BULLISH)),
+    # 4 — exchange hack / theft: BTC bid pulled, flight-to-safety bid for gold.
+    ("hack",
+     ("hack", "exploit", "breach", "drained", "drains", "stolen funds",
+      "siphoned"),
+     (_BEARISH, _BULLISH, _MIXED)),
+    # 5 — ETF approval / launch: structurally BTC bullish; gold largely unaffected.
+    ("ETF approval",
+     ("etf approval", "etf approved", "approves etf", "approve etf", "etf launch",
+      "etf greenlight", "spot etf approval"),
+     (_BULLISH, _MIXED, _MIXED)),
+    # 6 — ETF denial / delay: BTC bearish; gold largely unaffected.
+    ("ETF denial",
+     ("etf denial", "etf denied", "etf rejected", "rejects etf", "etf delay",
+      "etf delayed", "postpones etf"),
+     (_BEARISH, _MIXED, _MIXED)),
+    # 7 — sanctions / tariffs / TRADE war: USD-as-weapon → both hard assets bid.
+    #     Ranked above the kinetic-war theme so "trade war" resolves here.
+    ("tariffs",
+     ("sanction", "sanctions", "tariff", "tariffs", "trade war", "export ban",
+      "embargo"),
+     (_BULLISH, _BULLISH, _MIXED)),
+    # 8 — ceasefire / peace / de-escalation: safe-haven bid unwinds → gold down.
+    #     Ranked above the war theme so "ceasefire in the war" reads as de-escalation.
+    ("ceasefire",
+     ("ceasefire", "peace deal", "peace talks", "peace agreement", "de-escalation",
+      "de escalation", "truce"),
+     (_MIXED, _BEARISH, _MIXED)),
+    # 9 — war / attack / invasion / military strike: risk-off, classic gold haven surge.
+    ("geopolitical",
+     ("war", "attack", "invasion", "invades", "missile", "airstrike",
+      "military strike", "strike"),
+     (_MIXED, _BULLISH, _BULLISH)),
+)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Normalisation + keyword matching primitives
+# ═════════════════════════════════════════════════════════════════════════════
+def normalize_headline(text: str) -> str:
+    """Lowercase, strip punctuation, collapse whitespace, drop a small stopword set.
+
+    Returns the normalised token string used for dedup token-similarity. Punctuation
+    becomes whitespace (so "non-farm" → "non farm" — fine for dedup), tokens are
+    split on whitespace, and the small NEWS_STOPWORDS set is removed so similarity
+    keys on CONTENT words. None-safe (None → "").
+    """
+    lowered = (text or "").lower()
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", lowered)
+    tokens = [t for t in cleaned.split() if t not in NEWS_STOPWORDS]
+    return " ".join(tokens)
+
+
+def _strip_exclusions(text: str) -> str:
+    """Blank out every NEWS_KEYWORD_EXCLUSIONS phrase (word-boundary) from ``text``.
+
+    Applied BEFORE keyword matching so a trigger living inside an innocuous phrase
+    ("war" in "price war") can never fire. Genuinely relevant compounds ("trade
+    war") are simply not in the exclusion list, so they survive and still match.
+    """
+    for phrases in NEWS_KEYWORD_EXCLUSIONS.values():
+        for phrase in phrases:
+            text = re.sub(rf"\b{re.escape(phrase)}\b", " ", text)
+    return text
+
+
+def _find_keywords(text: str, keywords: list[str]) -> list[str]:
+    """Distinct keywords from ``keywords`` present in ``text`` on WORD BOUNDARIES.
+
+    Order follows the keyword list (stable, deterministic). Word boundaries stop the
+    classic substring false positives ("hack" inside "hackathon" never matches —
+    and "hackathon" is excluded up front anyway).
+    """
+    found: list[str] = []
+    for kw in keywords:
+        if kw not in found and re.search(rf"\b{re.escape(kw)}\b", text):
+            found.append(kw)
+    return found
+
+
+def match_tier_keywords(text: str) -> tuple[int, list[str]]:
+    """Text-only tier classification of one headline (CLAUDE.md §8).
+
+    Unlike calendar.classify_tier there is NO feed ``raw_impact`` to fall back on —
+    a breaking headline is pure text. Exclusion phrases are stripped first, then:
+      • any TIER_1 keyword → ``(1, [matches])``
+      • else any TIER_2 keyword → ``(2, [matches])``
+      • else ``(3, [])``  (Tier-3 keywords aren't surfaced — "nothing notable").
+    """
+    cleaned = _strip_exclusions((text or "").lower())
+    tier1 = _find_keywords(cleaned, TIER_1_KEYWORDS)
+    if tier1:
+        return (1, tier1)
+    tier2 = _find_keywords(cleaned, TIER_2_KEYWORDS)
+    if tier2:
+        return (2, tier2)
+    return (3, [])
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Scoring + direction
+# ═════════════════════════════════════════════════════════════════════════════
+def score_headline(text: str, source_weight: float) -> dict:
+    """Deterministic 1–5 severity for one headline.
+
+        base = {1: 4, 2: 3, 3: 1}[tier]
+        tier 1 AND >= 2 distinct Tier-1 keywords → base = 5   (compounding catalysts)
+        source_weight < SOURCE_CREDIBILITY_DOCK  → base = max(1, base - 1)
+        score = clamp(base, 1, 5)
+
+    Returns ``{"score", "tier", "matched_keywords"}``.
+
+    LIMITATION (deliberate v1): this is severity-BY-KEYWORD, not surprise-magnitude.
+    A breaking headline has no forecast anchor to measure a surprise against (unlike
+    a scheduled print's forecast vs. actual), so we can only grade by which keywords
+    fired, never by HOW MUCH a number beat expectations. Surprise weighting waits for
+    a structured-data join.
+    """
+    tier, matched = match_tier_keywords(text)
+    base = _TIER_BASE_SCORE[tier]
+    if tier == 1 and len(set(matched)) >= 2:
+        base = 5  # two independent Tier-1 catalysts in one headline → max severity
+    if source_weight < SOURCE_CREDIBILITY_DOCK:
+        base = max(1, base - 1)
+    score = max(1, min(5, base))
+    return {"score": score, "tier": tier, "matched_keywords": matched}
+
+
+def infer_news_direction(text: str) -> dict:
+    """Map a headline's THEME to BTC / XAU / DXY directions + a label (CLAUDE.md §8).
+
+    A scheduled event was "if hot"; a breaking headline STATES the event, so the
+    theme maps straight to directions. Themes are tried in the precedence order
+    documented on ``_NEWS_THEMES`` (FIRST match wins). Exclusion phrases are stripped
+    first, so "strike a deal" / "strike price" never read as a military strike.
+
+    Returns ``{"btc", "xau", "dxy", "theme"}`` — each direction
+    "bullish" | "bearish" | "mixed". No theme matched → all "mixed", theme "general"
+    (honest: no claimed edge). Whether BTC and XAU OPPOSE (the §8 divergence) is left
+    for the formatter to read off the returned directions.
+    """
+    cleaned = _strip_exclusions((text or "").lower())
+    for label, keywords, (btc, xau, dxy) in _NEWS_THEMES:
+        if any(re.search(rf"\b{re.escape(kw)}\b", cleaned) for kw in keywords):
+            return {"btc": btc, "xau": xau, "dxy": dxy, "theme": label}
+    return {"btc": _MIXED, "xau": _MIXED, "dxy": _MIXED, "theme": "general"}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Deduplication
+# ═════════════════════════════════════════════════════════════════════════════
+def headline_similarity(a_norm: str, b_norm: str) -> float:
+    """Jaccard similarity over token SETS of two NORMALISED headlines (0.0–1.0).
+
+    |A ∩ B| / |A ∪ B|. Inputs are expected to be normalize_headline() output. Two
+    empty strings → 0.0 (no shared content to claim a match — never collapse empties).
+    """
+    a = set(a_norm.split())
+    b = set(b_norm.split())
+    union = a | b
+    if not union:
+        return 0.0
+    return len(a & b) / len(union)
+
+
+def is_duplicate(new_norm: str, recent_norms: list[str]) -> bool:
+    """True if ``new_norm`` matches ANY recent normalised headline at/above threshold.
+
+    Duplicate ⇔ ``headline_similarity(new, recent) >= DEDUP_SIMILARITY_THRESHOLD``
+    for some recent headline — the same story reworded across feeds collapses to one.
+    """
+    return any(
+        headline_similarity(new_norm, prior) >= DEDUP_SIMILARITY_THRESHOLD
+        for prior in recent_norms
+    )

@@ -1,0 +1,340 @@
+# CLAUDE.md — ATLAS Trading Intelligence System
+
+> This file is the single source of truth for the ATLAS project.
+> Claude Code reads this at the start of every session. Do not delete or rename it.
+> Keep it updated as the project evolves.
+
+---
+
+## 1. What ATLAS Is
+
+ATLAS is a personal trading intelligence layer for **manual** discretionary trading.
+It does NOT place trades. It does NOT auto-execute. It tells the trader (Arif):
+
+1. **When** to trade — which session window is good/bad right now
+2. **What bias** to hold — is BTC / XAUUSD bullish, bearish, or neutral, and why
+3. **When to stand down** — is a high-impact news event near, suppress trading
+
+The output is a single unified market-state object surfaced two ways:
+- A **local React dashboard** (visual cockpit, refreshes every 30s)
+- **Telegram + Discord alerts** (scheduled briefs + real-time warnings)
+
+The core problem ATLAS solves is **indecision** — giving one clear stance
+(AGGRESSIVE / CAUTIOUS / STANDDOWN) instead of scattered raw signals.
+
+---
+
+## 2. Non-Negotiable Rules (read before writing any code)
+
+1. **ATLAS never executes trades.** No order placement, ever. Reference/advisory only.
+2. **All times are Asia/Dhaka (UTC+6).** Store internally as UTC, display as Dhaka.
+   Always use timezone-aware datetimes. Never use naive `datetime.now()`.
+3. **XAUUSD = PAXGUSDT from Binance.** We do NOT use MT5. PAXG is gold-backed and
+   tracks spot gold closely. All "XAU" / "gold" references resolve to PAXGUSDT data.
+4. **Binance `is_buyer_maker=True` means the SELLER was aggressive** → negative CVD delta.
+   This is a hard rule across all of Arif's systems. Never invert it.
+5. **No paid APIs in v1.** Every data source must have a free tier. Listed in §6.
+6. **Develop locally on Windows first.** AWS deployment is Session 9 only.
+   Do not add cloud-specific code paths until then.
+7. **Alerts must be strategy-specific and detailed**, never generic. Each alert states
+   the event, the BTC impact, the XAU impact, and the suggested action.
+8. **Build one module per session.** Do not build ahead. Respect the build order in §10.
+
+---
+
+## 3. Tech Stack
+
+| Layer | Technology |
+|---|---|
+| Language | Python 3.11+ |
+| Async | asyncio (all collectors run async) |
+| WebSocket (Binance) | `websockets` library |
+| HTTP | `httpx` (async) |
+| Backend API | FastAPI + `uvicorn` |
+| Dashboard push | WebSocket (FastAPI native) |
+| Frontend | React (JSX) + inline styles (no Tailwind build step) |
+| Charts | Recharts (mini sparklines) |
+| Telegram | `python-telegram-bot` or raw Bot API via httpx |
+| Discord | Webhook via httpx |
+| Scheduling | `apscheduler` |
+| Config | `.env` via `python-dotenv` |
+| Calendar source | Forex Factory (scrape) + hardcoded fallback |
+
+---
+
+## 4. Project File Structure
+
+```
+atlas/
+├── CLAUDE.md                  # this file
+├── .env                       # secrets (never commit)
+├── .env.example               # template
+├── requirements.txt
+│
+├── config/
+│   ├── settings.py            # loads .env, holds all thresholds & constants
+│   └── events_2026.py         # hardcoded FOMC/CPI/NFP/PCE fallback calendar
+│
+├── src/
+│   ├── collectors/
+│   │   ├── prices.py          # Module 2 — Binance WS: BTCUSDT + PAXGUSDT
+│   │   ├── calendar.py        # Module 1 — Forex Factory + fallback
+│   │   └── news.py            # Module 3 — RSS breaking-news scanner
+│   │
+│   ├── engine/
+│   │   ├── session.py         # Module 4 — Dhaka session clock + quality
+│   │   ├── scorer.py          # news impact scoring (1–5)
+│   │   └── brain.py           # Module 5 — synthesizer → AtlasState
+│   │
+│   ├── outputs/
+│   │   ├── telegram.py        # Module 7a — 3 alert types
+│   │   ├── discord.py         # Module 7b — webhook alerts
+│   │   └── api.py             # Module 6 — FastAPI + WebSocket server
+│   │
+│   └── main.py                # orchestrator — wires everything, runs scheduler
+│
+├── dashboard/                 # React frontend (Session 8)
+│   └── src/
+│       ├── App.jsx
+│       ├── components/
+│       └── hooks/useAtlasState.js
+│
+├── tests/
+│   ├── test_session.py
+│   ├── test_scorer.py
+│   └── test_brain.py
+│
+└── deploy/                    # Session 9 — AWS
+    ├── atlas.service          # systemd unit
+    └── README_AWS.md
+```
+
+---
+
+## 5. The AtlasState Object (the heart of the system)
+
+Every module feeds into `brain.py` which produces ONE `AtlasState` dict.
+The dashboard and all alerts read from this. Keep this schema stable.
+
+```python
+AtlasState = {
+    # ── Session ──
+    "session_name": "London Core",
+    "session_quality": "GREEN",          # GREEN | YELLOW | RED
+    "session_quality_reason": str,
+
+    # ── News Risk ──
+    "news_risk_level": "MEDIUM",         # LOW | MEDIUM | HIGH | CRITICAL
+    "next_event_name": "US CPI",
+    "next_event_minutes": 102,
+    "next_event_tier": 1,                # 1 | 2 | 3
+    "standdown_active": False,
+    "standdown_reason": None,
+
+    # ── Asset Bias (per asset) ──
+    "btc_bias": "BULLISH",               # BULLISH | BEARISH | NEUTRAL
+    "btc_bias_strength": 68,             # 0–100
+    "btc_bias_reason": str,
+    "xau_bias": "NEUTRAL",
+    "xau_bias_strength": 41,
+    "xau_bias_reason": str,
+
+    # ── Live prices (for dashboard) ──
+    "btc": {price, change_1h, change_24h, atr_pct, vwap, above_vwap, spark[]},
+    "xau": {price, change_1h, change_24h, atr_pct, vwap, above_vwap, spark[]},
+    "dxy": float,                        # optional, from Yahoo
+    "us10y": float,                      # optional, from FRED
+
+    # ── Overall Stance ──
+    "stance": "CAUTIOUS",                # AGGRESSIVE | CAUTIOUS | STANDDOWN
+    "stance_reason": str,
+
+    # ── Alerts ──
+    "active_alerts": [ {type, time, msg} ],
+
+    "last_updated": "2026-06-24T17:23:00+06:00",
+}
+```
+
+### Stance decision logic (in brain.py)
+```
+IF news Tier 1 within 30 min        → STANDDOWN
+ELIF news Tier 1 within 90 min      → CAUTIOUS (reduce size)
+ELIF session_quality == RED         → STANDDOWN
+ELIF ATR percentile > 80            → CAUTIOUS (volatility spike)
+ELIF session_quality == GREEN
+     AND bias_strength > 60
+     AND no news headwind           → AGGRESSIVE
+ELSE                                → CAUTIOUS
+```
+
+---
+
+## 6. Data Sources (all free tier)
+
+| Data | Source | Method | Refresh |
+|---|---|---|---|
+| BTCUSDT price | Binance WS (`aggTrade`) | websocket | real-time |
+| XAUUSD (=PAXGUSDT) | Binance WS (`aggTrade`) | websocket | real-time |
+| Klines (ATR/VWAP) | Binance WS (`kline_5m`) | websocket | per bar |
+| Economic calendar | Forex Factory | scrape weekly | 30 min |
+| Calendar fallback | `config/events_2026.py` | hardcoded | static |
+| Breaking news | CoinDesk RSS, ForexLive RSS, Reuters RSS | poll | 2–5 min |
+| DXY (optional) | Yahoo Finance `DX-Y.NYB` | httpx | 5 min |
+| US10Y (optional) | FRED API (`DGS10`) | httpx | 15 min |
+
+DXY and US10Y are **optional enrichment** — system must work without them.
+
+---
+
+## 7. Session Windows (Dhaka UTC+6)
+
+Defined in `session.py`. Base quality before news/volatility adjustments:
+
+| Window | Dhaka Time | Base Quality |
+|---|---|---|
+| Dead Zone | 00:00–06:00 | 🔴 RED |
+| Asia Open | 06:00–09:00 | 🟡 YELLOW |
+| Asia Momentum | 09:00–11:00 | 🟢 GREEN |
+| Asia Close | 11:00–13:00 | 🟡 YELLOW |
+| Pre-London | 13:00–15:00 | 🟡 YELLOW |
+| London Open | 15:00–17:30 | 🟢 GREEN |
+| London Core | 17:30–19:30 | 🟢 GREEN |
+| London/NY Overlap | 19:30–21:30 | 🟢 GREEN |
+| NY Core | 21:30–23:00 | 🟡 YELLOW |
+| NY Close | 23:00–00:00 | 🔴 RED |
+
+**Quality downgrades (applied on top of base):**
+- Tier 1 news within 45 min → force RED
+- ATR percentile > 80 → drop one level
+- Weekend (Sat/Sun) → all GREEN become YELLOW (thin crypto liquidity)
+- DST: US releases shift 1h earlier in Dhaka Mar 8 – Nov 1 (EDT). Handle in calendar.
+
+---
+
+## 8. News Impact Framework (domain knowledge for scorer.py)
+
+### Event tiers
+- **Tier 1 (RED):** FOMC, CPI, NFP, PCE, GDP Advance, ETF approval/denial, war/attack, major hack
+- **Tier 2 (ORANGE):** PPI, ADP, dot plot detail, Treasury auctions, tariffs, elections
+- **Tier 3 (YELLOW):** PMI, JOLTS, consumer confidence, minor data
+
+### Directional impact rules (the key divergence)
+| Event outcome | BTC | XAUUSD (PAXG) |
+|---|---|---|
+| CPI/PCE hotter than forecast | 📉 bearish | 📈 bullish (inflation hedge) |
+| CPI/PCE cooler than forecast | 📈 bullish | 📉 mild bearish |
+| Fed rate CUT | 📈 bullish | 📈 bullish (USD weak) |
+| Fed rate HIKE | 📉 bearish | 📉 then recovers |
+| Hawkish dot plot (fewer cuts) | 📉 bearish | 📉 USD strength |
+| Strong jobs + hot wages | 📉 bearish | mixed |
+| Weak jobs + rising unemployment | 📈 bullish | 📈 safe haven |
+| War / geopolitical escalation | risk-off | 📈📈 safe haven surge |
+| ETF approval | 📈📈 | unaffected |
+| Exchange hack | 📉 | 📈 flight to safety |
+
+**CRITICAL divergence:** Hot CPI/PCE → BTC DOWN while XAU UP **simultaneously.**
+This is the single most exploitable pattern. Alerts must flag it explicitly.
+
+### Trading rules baked into alerts
+- Never trade the first 1–2 candles post-release (retail noise). 3rd candle = direction.
+- FOMC has TWO reversal points: 2:00 PM ET statement + 2:30 PM ET press conference.
+- Stagflation (weak GDP + hot PCE) = worst case for BTC, no fade, directional dump.
+- Forward chain: PPI (preview) → CPI (confirm) → PCE (final word) → FOMC (action).
+
+### News scoring (scorer.py output: 1–5)
+Score by: keyword tier × surprise magnitude × asset relevance.
+Score ≥ 4 → immediate Telegram + Discord alert. Score < 2 → log only, no alert.
+
+---
+
+## 9. Alert Specifications (outputs/telegram.py + discord.py)
+
+Three alert types. All must be detailed and strategy-specific.
+
+**Type A — Morning Brief** (scheduled 06:00 Dhaka daily)
+Contents: today's scheduled events w/ impact + Dhaka times, session windows w/
+blackout periods, BTC & XAU bias one-liners, overall stance.
+
+**Type B — Pre-Event Warning** (45 min before any Tier 1 event)
+Contents: event name, minutes until, impact tier, BTC/XAU expected direction,
+the divergence note if CPI/PCE, explicit standdown time.
+
+**Type C — Breaking News** (real-time, score ≥ 4)
+Contents: headline, source, timestamp, impact score (1–5), event type,
+BTC direction, XAU direction, DXY direction, suggested action (wait for 3rd candle).
+
+Discord mirrors all three via webhook. Telegram is primary.
+
+---
+
+## 10. Build Order (one module per session)
+
+| Session | Build | Done When |
+|---|---|---|
+| 0 | Scaffold + settings.py + events_2026.py + .env | Folders exist, config loads |
+| 1 | session.py | Prints correct session + quality for any Dhaka time |
+| 2 | prices.py (BTC + PAXG WS) | Live prices + ATR% + VWAP streaming |
+| 3 | brain.py v1 | Produces valid AtlasState from session + prices |
+| 4 | telegram.py (Morning Brief) | Real brief lands in Telegram at 06:00 |
+| 5 | calendar.py (Forex Factory + fallback) | Live events replace hardcoded |
+| 6 | news.py + scorer.py + discord.py | Breaking news → scored → alerted |
+| 7 | api.py (FastAPI + WebSocket) | Backend serves AtlasState over WS |
+| 8 | dashboard integration | JSX shows live data from WS |
+| 9 | AWS deploy | systemd service runs 24/7 on EC2 |
+
+**Each session is self-contained.** Start fresh, this CLAUDE.md provides context.
+At the end of each session, update the "Progress Log" below.
+
+---
+
+## 11. Coding Conventions
+
+- Async-first: all collectors are `async def`, run under one event loop in main.py.
+- Type hints on all function signatures.
+- No magic numbers — all thresholds live in `config/settings.py` (ATR cutoff,
+  news windows, bias thresholds, session times).
+- Each module exposes a clean interface; brain.py imports from collectors/engine only.
+- Logging via Python `logging` (not print) — INFO for normal, WARNING for alerts fired.
+- Graceful degradation: if a data source fails, log it and continue with what's available.
+- Keep functions small and testable. brain.py logic must be unit-testable without network.
+- Dashboard uses inline styles (no build step) so it runs with a single static serve.
+
+---
+
+## 12. Claude Code Workflow Notes (for Arif)
+
+- **Default mode:** type a request, Claude Code plans + edits files, you approve diffs.
+- **Approve `pip install`** and running scripts when prompted (needed for testing modules).
+- **One module per session** — paste that session's prompt, let it build + test, verify.
+- After each session works, tell Claude Code to **update the Progress Log in CLAUDE.md**.
+- For dashboard visual tweaks, describe what you see; bigger redesigns go back to chat.
+- Keep `.env` out of git. Commit `.env.example` only.
+
+---
+
+## 13. Progress Log (update after each session)
+
+| Session | Status | Notes |
+|---|---|---|
+| 0 — Scaffold | ✅ done | Folder tree + `__init__.py` + `.gitignore`; pinned `requirements.txt`; `.env.example`; `settings.py` (all constants + `get_secret`); `events_2026.py` (31-event fallback calendar, DST-correct Dhaka times, `get_events_for_day` / `get_next_tier1_event`); `tests/test_config.py` → 15 passing. Adversarial spec review: 0 confirmed defects. |
+| 1 — session.py | ✅ done | Pure/sync `get_session_state` (window lookup w/ inclusive-start/exclusive-end + midnight wrap, deterministic ATR→weekend→news downgrade pipeline, binding-constraint reason) + `get_day_schedule` (10 windows, done/active/upcoming, weekend-capped display_quality). Reads `SESSION_WINDOWS`/thresholds from settings; fetches nothing. tz coercion mirrors events_2026 (naive=Dhaka-local, aware→Dhaka). `tests/test_session.py` → 38 passing (midpoints, boundaries, full 24h coverage, all downgrades, reason precedence, tz). Demo: `python -m src.engine.session`. |
+| 2 — prices.py | ✅ done | Two-layer split: PURE funcs (`compute_cvd_delta` enforcing the §2 rule — `is_buyer_maker=True`→NEGATIVE delta, `compute_atr` simple-mean TR, `compute_atr_percentile` mean-rank 0–100, `compute_vwap` rolling ~24h-anchored, `compute_change_pct` ÷0-guarded, `build_sparkline`, `retry_delay` exp-backoff) + async `PriceCollector`/`AssetState`. Seeds both symbols via REST (288×5m=24h) then one COMBINED WS (aggTrade+kline_5m for BTC & PAXG); resilient: backoff + **RE-SEED on every reconnect**, per-asset staleness guard on `last_message_time` (any msg proves liveness). `snapshot()` = §5 shape + 2 flagged extensions (`cvd`, `is_stale`) + Dhaka-aware `last_update`; lazy ATR/VWAP recompute. Added 9 constants to settings.py. `tests/test_prices.py` → 28 passing (Layer A); full suite 81. Live demo: real BTC + **PAXG (XAU proxy) live**, cvd moves with trades, staleness flips True on forced gap. |
+| 3 — brain.py | ✅ done | Two-layer split mirroring S1–2. LAYER A pure: `compute_asset_bias` (4 weighted signals — VWAP pos / 1h mom / 24h trend / CVD **sign-only** in v1 — clamped to [-1,1], weights total 1.0 → strength=round(\|score\|·100), NEUTRAL band 20; reason names the 2–3 driving signals ranked by weighted contribution, appends stale note LAST), `compute_news_risk_level` (Tier-1-only this session → LOW/MEDIUM/HIGH/CRITICAL on 240/90/30 boundaries), `decide_stance` (§5 ladder EXACT priority 1–7, first-match-wins, binding-rule reason; AGGRESSIVE names the strong asset; stale blocks AGGRESSIVE but never standdowns alone), `build_active_alerts` (DANGER/WARNING/SUCCESS/INFO feed, CPI/PCE §8 divergence note, INFO fallback only when nothing else fired — never empty, never noisy). LAYER B `build_atlas_state` orchestrates calendar→session (uses BTC atr_pct as market-vol proxy)→bias→news→stance→alerts into the full §5 dict; None-safe when no Tier 1 remains; dxy/us10y passthrough. Added 9 constants to settings.py. `tests/test_brain.py` → 48 passing (bias extremes/flat/stale/cancellation, news boundaries, every stance rule in isolation + priority, alert types, full assembly + None-safe + standdown⇔STANDDOWN); full suite **129** green. **First end-to-end run** (`python -m src.engine.brain`): live BTC+PAXG → coherent AtlasState (Pre-London YELLOW, BTC BULLISH 45 / XAU BEARISH 35 w/ readable reasons, news LOW, one CAUTIOUS stance, clean-window INFO alert) — the whole stack now runs together and reads like the dashboard mock. |
+| 4 — telegram.py | ✅ done | Two-layer split (S1–3 discipline). LAYER A pure: `html_escape` (&,<,> — ampersand first, no double-escape), `derive_day_posture` (event-count → CLEAR/NORMAL/CAUTIOUS/HIGH-ALERT + calm directive; CAUTIOUS names the event, time & blackout), `compute_blackout_window` ([−STANDDOWN, +POST_EVENT_BLACKOUT_MINUTES], same-day clamped so near-midnight never wraps), `format_event_line` (tier→🔴🟠🟡, ↑/↓/↔ "if hot" note, §8 "(divergence)" tag only for CPI/PCE-family with opposed legs, blackout line Tier 1 only), `format_session_plan` (greens led w/ times, yellows compact, dead RED zones omitted, labeled 🔴 BLACKOUT overlay per Tier 1, uses weekend-capped `display_quality`), `format_bias_line` (bias→🟢🔴➡️, conviction number for directional only, reason trimmed to first clause + lower-cased lead, "· data stale" append), `format_morning_brief` (full §9 Type A assembly, HTML parse mode, honesty caption "06:00 — will evolve", None-safe "None scheduled" path). LAYER B: `send_telegram_message` (httpx POST, parse_mode HTML, **never raises** — missing-secret/HTTP/network all → WARNING + False), `generate_and_send_brief` (live snapshots → build_atlas_state → brief → send; stale-safe), `schedule_morning_brief` (APScheduler cron 06:00 Asia/Dhaka). Added 4 constants to settings.py. `tests/test_telegram.py` → 25 passing (Layer A + forced missing-secret no-op); full suite **154** green. Live demo (`python -m src.outputs.telegram`): seeds real BTC+PAXG → renders a clean, scannable brief from live state; scheduler proven armed (`cron[hour='6',minute='0']`, next fire 2026-06-26 06:00 +06:00). The morning brief now renders end-to-end and the 06:00 trigger fires — **it lands in Telegram once `.env` carries TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID** (not present yet; send path verified to no-op gracefully until then). |
+| 5 — calendar.py | ✅ done | Two-layer split (S1–4 discipline). LAYER A pure: `parse_feed_entry` (USD-only country filter, ISO+offset→Dhaka-aware, None-safe on missing/naive/unparseable date or non-dict), `classify_tier` (curated TIER_1/TIER_2 keyword match → else raw_impact: High→2, Med/Low→3; documented edge: unrecognized High = Tier 2, not the curated standdown set — so "Final GDP" correctly stays T2 while only "GDP Advance" earns T1), `derive_directional_bias` (the §8 encoding the feed lacks — inflation→BTC↓/XAU↑ **divergence** checked FIRST, rate→↓/↓, jobs→↓/mixed, growth/unknown→mixed/mixed), `enrich_event` (full events_2026 schema incl. synthesized `event_id` + additive `actual`), `current_week_range` (Mon00:00→Sun23:59 Dhaka), `merge_calendars` (week-split: **live owns this week, hardcoded = future fallback**, no dupes, sorted). LAYER B: module cache **seeded to hardcoded on import** so sync reads work before any fetch; `fetch_live_calendar` (httpx GET, returns [] on ANY failure — never raises), `refresh_calendar` (sanity gate < `CALENDAR_MIN_EVENTS_SANITY`→`"fallback"`/cache=hardcoded, else merge→`"live"`), sync `get_events_for_day` / `get_next_tier1_event` over the cache (identical signatures to events_2026), `schedule_calendar_refresh` (APScheduler interval 30m; `await refresh_calendar()` primes at startup). Added 5 `CALENDAR_*` constants to settings.py. **Import migration**: brain.py + telegram.py now read the calendar from `src.collectors.calendar` (cache defaults to hardcoded → no behavior change, no existing test patched the old path). `tests/test_calendar.py` → 33 passing (Layer A fixtures: USD/EUR/malformed parse, tier/bias tables, enrich schema, week-range, merge cases; Layer B: fetch []-on-error, refresh fallback/live, sync-before-fetch parity with events_2026); **full suite 187** green. Live demo (`python -m src.collectors.calendar`): real feed → **LIVE active, 30 live + 30 future hardcoded = 60**, next Tier 1 = Core PCE today 18:30 with BTC↓/XAU↑; bad-URL re-run → **FALLBACK, 31 hardcoded events, sane next Tier 1**. The brain/brief now read the live calendar, with the hardcoded list as an always-on safety net. |
+| 6 — news.py | ✅ done | Two-layer split (S1–5 discipline) across THREE files. LAYER A pure `engine/scorer.py`: `normalize_headline` (lowercase/strip-punct/collapse/stopword-drop → dedup token string), `match_tier_keywords` (TEXT-ONLY tiering — no feed raw_impact, unlike calendar.py — on WORD BOUNDARIES `\b`, exclusion-phrases stripped FIRST so "war" in "price war" can't fire while "trade war" survives), `score_headline` (deterministic 1–5: tier base 4/3/1; ≥2 distinct Tier-1 → 5; sub-0.8-cred source docked one notch; severity-by-keyword — surprise-MAGNITUDE needs a forecast anchor, deferred), `infer_news_direction` (the §8 free-text encoding; 9 themes, FIRST-match precedence — tariffs & ceasefire ranked ABOVE generic war so "trade war"→tariffs and "ceasefire in the war"→ceasefire; hot-inflation = BTC↓/XAU↑ divergence), `headline_similarity` (Jaccard token-set) + `is_duplicate` (≥ `DEDUP_SIMILARITY_THRESHOLD`). LAYER B `collectors/news.py`: async `fetch_feed` (httpx bytes → feedparser, **[]-on-ANY-failure, never raises**), `poll_once` (gather all feeds, oldest→newest: **SILENT-SEED** on first pass; dedup vs in-memory recent-store TTL=180m; **AGE-GUARD** >60m = seeded-not-alerted; gate score≥`ALERT_SCORE_MIN` → `dispatch_breaking_alert` to BOTH channels), `run_monitor` (seed then loop every 120s), `get_recent_alerts` (sync dashboard seam — Session 7/8), `format_breaking_telegram` (§9 Type C HTML — impact bar █/░, divergence tag when BTC/XAU oppose). OUTPUT `outputs/discord.py`: `send_discord_alert` (rich embed, critical-red/high-orange by score, **never raises**, missing-URL no-op), `send_discord_message` (plain fallback for later Type A/B mirrors). Added 11 `NEWS_*`/`DISCORD_*` constants + 2 breaking-news triggers (rate cut/hike) to settings; `feedparser==6.0.11` pinned. `tests/test_scorer.py` (34) + `tests/test_news.py` (9) → **full suite 230** green. Live demo (`python -m src.collectors.news`): real CoinDesk + ForexLive feeds (**Reuters 404 → degraded gracefully, others continued**), silent-seed fired **0 alerts on 49 headlines**, two poll cycles re-dispatched **0** (dedup held), only score≥4 flagged; synthetic 5/5 → **Discord mirror LANDED (real embed)**, Telegram returned **403 "bot was blocked by the user"** (sender no-raised gracefully — bot needs an unblock + `/start` to deliver). Known v1 noise (acknowledged, not a defect): metaphorical "proxy war" scores as geopolitical. |
+| 7 — api.py | ✅ done | Two-layer split (S1–6 discipline). **The six modules now run as ONE asyncio process.** LAYER A pure/in-process: `StateHolder` (single-writer reference swap — set/get/last_set_at, never mutates in place), `ConnectionManager` (connect/disconnect/client_count + `broadcast` that isolates each send and **prunes a broken client** without starving the healthy ones), `assemble_health` (operational truth → "degraded" if any price stale OR calendar on fallback OR any feed down; uptime/seconds-since math from passed-in datetimes), `merge_breaking_alerts` (converts dispatched breaking-news store items → §5 `{type,time,msg}`, score≥5→DANGER else WARNING, **appends onto brain's feed de-duped by msg** — brain.py untouched), `wait_for_collector_ready` (monotonic-clock poll until BOTH symbols live, else proceed). LAYER B FastAPI + **lifespan orchestration** (no module globals — singletons on app.state; `testing` flag short-circuits live startup for offline TestClient): STARTUP ORDER = collector.run() → wait_for_collector_ready → `await refresh_calendar` → `poll_once(first_pass=True)` silent-seed → **first AtlasState built synchronously** (server never serves None) → ONE shared AsyncIOScheduler (calendar refresh + 06:00 brief both on it) → background loops; the **rebuild+broadcast heartbeat is the ONLY writer** of AtlasState (every STATE_REBUILD_SECONDS: build complete new dict → merge breaking alerts → holder.set → broadcast; try/except-continue so one bad cycle never kills it); CLEAN SHUTDOWN cancels every task, stops scheduler, stops collector, awaits cancellations, swallows CancelledError. Routes: `GET /api/state` (503 warming_up only pre-first-build), `GET /api/health`, `GET /` (advisory-only index), `WS /ws` (state on connect + every heartbeat; one client's drop never affects others). `src/main.py` = thin uvicorn launcher (`python -m src.main` → "service starting on http://127.0.0.1:8000"). **Light wiring (signature-only, no behavior change):** `schedule_morning_brief(collector, scheduler=None)` now accepts the shared scheduler (mirrors `schedule_calendar_refresh`); added operational-truth seams `news.get_feed_status()` + `calendar.get_calendar_source()` for the health panel (additive, like S6's `get_recent_alerts`). Added 6 constants to settings.py. `tests/test_api.py` → 21 passing (Layer A units + routes/WS via offline TestClient in `testing` mode with pre-seeded synthetic state); **full suite 251** green (was 230). **Live run** (`python -m src.main` + in-process uvicorn driver): startup order executed in sequence (collector seeded→ready→calendar LIVE 60 events→news silent-seed 0 alerts→first state→scheduler→loops→serving); `/api/state` advanced across two ~30s pulls (single-writer proof); `/api/health` honestly **"degraded"** (Reuters 404 down — the known S6 issue — prices fresh, calendar live); WS delivered state on connect + a second full AtlasState ~30s later (the heartbeat the dashboard will consume); graceful shutdown clean — "no tasks left dangling", zero traceback. Ready for the Session 8 dashboard to consume `/ws` + `/api/state`. |
+| 8 — dashboard | ✅ done | React cockpit LIVE on the Session 7 WebSocket — connection/stale honesty proven; one-command serving from FastAPI. **Step 1 backend enrichment** (api.py rebuild loop only — brain.py untouched, mirrors merge_breaking_alerts): pure `build_today_events` (calendar events → `{name, time HH:MM, tier, btc_dir, xau_dir, status}`; status done/next/upcoming vs `now`, soonest name-matched Tier 1 = "next") + `state["day_schedule"]`/`state["today_events"]` attached as flagged additive dashboard fields; +3 tests → full suite **254** green. **Vite + React app** (`dashboard/`, deps = react/react-dom/vite only, inline styles, hand-rolled SVG spark kept — no Tailwind/Recharts): mock `atlas-dashboard.jsx` restructured into §4 layout (App + theme + config + `hooks/useAtlasState.js` + 8 components) preserving the exact visual design. **THE WS HOOK** owns the socket + health: open→"live"/reset attempts; message→parse/setState/stamp/"live"; close/error→capped backoff reconnect (1s·2^n ≤15s, 6 attempts → "disconnected", keeps retrying); a 1s ticker computes `secondsSinceUpdate` so a SILENTLY dead-but-open socket flips `isStale` at >65s (≈2× the 30s beat); full cleanup, StrictMode-safe (no zombie sockets). **Connection honesty** (`ConnectionStatus` pill, always visible): connecting/LIVE/STALE/RECONNECTING/DISCONNECTED with directive copy; not-live OR stale desaturates the price+bias panels; per-asset `is_stale` (Session 2 guard) badges that panel "STALE" even when the connection is live — a frozen price is never shown as current. **Honest placeholders**: DXY/US10Y `??` "—", real BTC CVD shown, mock's invented dominance/Fear&Greed/funding cells replaced (CVD, session quality, news risk, connection); news gauge = `news_risk_level`→arc position (no fabricated score), centre = minutes-to-event. **Mock→live mapping**: every component reads §5 snake_case (SessionTimeline←day_schedule, EventTimeline←today_events, AlertFeed icon derived from type, XAU labelled "via PAXG"). **One-command serving**: `npm run build`→`dist/`; api.py mounts `StaticFiles` at "/" guarded on dist existence (root serves index.html when built, JSON index in dev; /api/* + /ws keep precedence), WS_URL derives from `window.location` in prod / defaults :8000 in dev. **Live-verified**: built clean (42 modules), full suite 254 green with mount active; `python -m src.main` alone served the dashboard at `/` (HTML + /assets/), `/api/state` + `/ws` both carried `day_schedule`(10)/`today_events`(11) alongside live BTC/PAXG + negative CVD, stance advanced CAUTIOUS→STANDDOWN across heartbeats as Core PCE crossed 30m, `/api/health` honestly "degraded" (Reuters 404). `dashboard/README.md` documents dev + one-command flows. |
+| 9 — AWS deploy | ⬜ not started | |
+
+---
+
+## 14. Glossary
+
+- **Stance** — the single output: AGGRESSIVE / CAUTIOUS / STANDDOWN.
+- **Bias** — directional lean per asset: BULLISH / BEARISH / NEUTRAL + 0–100 strength.
+- **Standdown** — suppress trading flag, triggered by Tier 1 news proximity.
+- **PAXG** — Pax Gold, Binance token used as the XAUUSD proxy.
+- **CVD** — Cumulative Volume Delta. Remember: `is_buyer_maker=True` = seller aggressive.
+- **Tier** — event impact class (1 highest). Drives RED session override + alert priority.

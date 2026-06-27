@@ -1,0 +1,203 @@
+"""Session 2 tests — price collector Layer A (pure, no network).
+
+Covers the CVD sign rule (the §2 non-negotiable), ATR over a hand-computed candle
+set, ATR percentile ranking at the extremes and middle, volume-weighted VWAP, the
+percent-change divide-by-zero guard, sparkline shape/order, and the exponential
+retry-delay clamp. Layer B (the async PriceCollector) is network code, verified in
+the live demo, not here.
+"""
+import pytest
+
+from config import settings
+from src.collectors import prices
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+def kline(high, low, close, open_=None, volume=0.0, open_time=0):
+    """Build a normalised kline dict (open defaults to close when unspecified)."""
+    return {
+        "open_time": open_time,
+        "open": close if open_ is None else open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+        "closed": True,
+    }
+
+
+# ── compute_cvd_delta — THE RULE (CLAUDE.md §2) ──────────────────────────────
+def test_buyer_maker_true_is_negative_delta():
+    # is_buyer_maker=True → SELLER was the aggressor → NEGATIVE delta. Never invert.
+    assert prices.compute_cvd_delta(5.0, True) == -5.0
+
+
+def test_buyer_maker_false_is_positive_delta():
+    # is_buyer_maker=False → BUYER was the aggressor → POSITIVE delta.
+    assert prices.compute_cvd_delta(5.0, False) == 5.0
+
+
+def test_cvd_running_sum_direction():
+    # Two aggressive buys then one aggressive sell → net positive, smaller.
+    total = 0.0
+    total += prices.compute_cvd_delta(3.0, False)  # +3
+    total += prices.compute_cvd_delta(2.0, False)  # +2
+    total += prices.compute_cvd_delta(4.0, True)   # -4
+    assert total == pytest.approx(1.0)
+
+
+def test_cvd_delta_preserves_quantity_magnitude():
+    assert prices.compute_cvd_delta(0.12345, True) == pytest.approx(-0.12345)
+    assert prices.compute_cvd_delta(0.12345, False) == pytest.approx(0.12345)
+
+
+# ── compute_atr — hand-computed True Range set ───────────────────────────────
+# Candles (high, low, close):
+#   k0: close=10                      (no TR — first candle, used as prev_close)
+#   k1: 12/10/11  prev_close=10 → TR=max(2, |12-10|=2, |10-10|=0)=2
+#   k2: 13/11/12  prev_close=11 → TR=max(2, |13-11|=2, |11-11|=0)=2
+#   k3: 15/11/14  prev_close=12 → TR=max(4, |15-12|=3, |11-12|=1)=4
+_ATR_CANDLES = [
+    kline(10, 9, 10),
+    kline(12, 10, 11),
+    kline(13, 11, 12),
+    kline(15, 11, 14),
+]
+
+
+def test_atr_period_3_is_mean_of_all_three_trs():
+    # last 3 TRs = [2, 2, 4] → mean 8/3
+    assert prices.compute_atr(_ATR_CANDLES, 3) == pytest.approx(8 / 3)
+
+
+def test_atr_period_2_uses_only_last_two_trs():
+    # last 2 TRs = [2, 4] → mean 3.0
+    assert prices.compute_atr(_ATR_CANDLES, 2) == pytest.approx(3.0)
+
+
+def test_atr_period_larger_than_available_averages_what_exists():
+    # Only 3 TRs available; period 10 → averages all three = 8/3.
+    assert prices.compute_atr(_ATR_CANDLES, 10) == pytest.approx(8 / 3)
+
+
+def test_atr_with_fewer_than_two_candles_is_zero():
+    assert prices.compute_atr([], 14) == 0.0
+    assert prices.compute_atr([kline(10, 9, 10)], 14) == 0.0
+
+
+def test_atr_rejects_nonpositive_period():
+    with pytest.raises(ValueError):
+        prices.compute_atr(_ATR_CANDLES, 0)
+
+
+# ── compute_atr_percentile — extremes and middle ─────────────────────────────
+_ATR_SERIES = [1.0, 2.0, 3.0, 4.0, 5.0]
+
+
+def test_atr_percentile_above_whole_series_is_100():
+    assert prices.compute_atr_percentile(10.0, _ATR_SERIES) == pytest.approx(100.0)
+
+
+def test_atr_percentile_below_whole_series_is_0():
+    assert prices.compute_atr_percentile(0.0, _ATR_SERIES) == pytest.approx(0.0)
+
+
+def test_atr_percentile_median_is_about_50():
+    # value 3 in [1,2,3,4,5]: below=2, equal=1 → (2 + 0.5)/5 * 100 = 50
+    assert prices.compute_atr_percentile(3.0, _ATR_SERIES) == pytest.approx(50.0)
+
+
+def test_atr_percentile_empty_series_is_zero():
+    assert prices.compute_atr_percentile(3.0, []) == 0.0
+
+
+def test_atr_percentile_top_of_its_own_series_is_near_100():
+    # The current value IS the max within the series (appears once): ~100, not <80.
+    series = [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert prices.compute_atr_percentile(5.0, series) >= 80.0
+
+
+# ── compute_vwap — verify volume weighting ───────────────────────────────────
+def test_vwap_is_volume_weighted_not_simple_mean():
+    # typical(k1)=10 vol=1 ; typical(k2)=20 vol=3 → (10*1 + 20*3)/4 = 70/4 = 17.5
+    # (a simple mean would be 15.0, so this proves the weighting).
+    candles = [
+        kline(10, 10, 10, volume=1.0),
+        kline(20, 20, 20, volume=3.0),
+    ]
+    assert prices.compute_vwap(candles) == pytest.approx(17.5)
+
+
+def test_vwap_uses_typical_price_hlc_over_3():
+    # typical = (12 + 6 + 9)/3 = 9 ; single candle vol=2 → vwap = 9.0
+    assert prices.compute_vwap([kline(12, 6, 9, volume=2.0)]) == pytest.approx(9.0)
+
+
+def test_vwap_zero_volume_guarded():
+    assert prices.compute_vwap([kline(10, 10, 10, volume=0.0)]) == 0.0
+
+
+def test_vwap_empty_is_zero():
+    assert prices.compute_vwap([]) == 0.0
+
+
+# ── compute_change_pct — positive, negative, divide-by-zero ───────────────────
+def test_change_pct_positive():
+    assert prices.compute_change_pct(110.0, 100.0) == pytest.approx(10.0)
+
+
+def test_change_pct_negative():
+    assert prices.compute_change_pct(90.0, 100.0) == pytest.approx(-10.0)
+
+
+def test_change_pct_divide_by_zero_guarded():
+    assert prices.compute_change_pct(123.0, 0.0) == 0.0
+
+
+# ── build_sparkline — exact length, oldest→newest ────────────────────────────
+def test_sparkline_returns_exactly_n_oldest_to_newest():
+    candles = [kline(c, c, float(c)) for c in range(1, 16)]  # closes 1..15
+    spark = prices.build_sparkline(candles, settings.SPARK_POINTS)
+    assert len(spark) == settings.SPARK_POINTS
+    assert spark == [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]
+
+
+def test_sparkline_fewer_than_n_returns_all_in_order():
+    candles = [kline(1, 1, 1.0), kline(2, 2, 2.0), kline(3, 3, 3.0)]
+    assert prices.build_sparkline(candles, 10) == [1.0, 2.0, 3.0]
+
+
+def test_sparkline_default_points_matches_dashboard_mock():
+    assert settings.SPARK_POINTS == 10
+
+
+# ── retry_delay — exponential growth, clamped at the cap ──────────────────────
+def test_retry_delay_grows_exponentially():
+    base, cap = settings.WS_BACKOFF_BASE, settings.WS_BACKOFF_MAX
+    assert prices.retry_delay(0, base, cap) == pytest.approx(1.0)
+    assert prices.retry_delay(1, base, cap) == pytest.approx(2.0)
+    assert prices.retry_delay(2, base, cap) == pytest.approx(4.0)
+    assert prices.retry_delay(3, base, cap) == pytest.approx(8.0)
+
+
+def test_retry_delay_clamps_at_cap():
+    base, cap = settings.WS_BACKOFF_BASE, settings.WS_BACKOFF_MAX
+    # 2**6 = 64 > 60 → clamped; far-future attempts stay clamped.
+    assert prices.retry_delay(6, base, cap) == pytest.approx(cap)
+    assert prices.retry_delay(20, base, cap) == pytest.approx(cap)
+
+
+def test_retry_delay_is_monotonic_nondecreasing():
+    base, cap = settings.WS_BACKOFF_BASE, settings.WS_BACKOFF_MAX
+    delays = [prices.retry_delay(a, base, cap) for a in range(10)]
+    assert delays == sorted(delays)
+    assert delays[-1] == pytest.approx(cap)
+
+
+# ── _rolling_atr_series — feeds the percentile a real distribution ───────────
+def test_rolling_atr_series_window_count():
+    # With N candles and period P, expect N - P windows (each needs P+1 candles).
+    candles = [kline(c + 1, c, float(c)) for c in range(1, 21)]  # 20 candles
+    series = prices._rolling_atr_series(candles, 14)
+    assert len(series) == 20 - 14
+    assert all(v >= 0 for v in series)

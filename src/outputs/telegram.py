@@ -1,0 +1,553 @@
+"""ATLAS Module 7a (Session 4) — Telegram Morning Brief.
+
+ONE message, sent at 06:00 Dhaka, that tells Arif what kind of trading day today
+is: the day's POSTURE (the headline), the session plan with news BLACKOUTS laid
+over it, the opening bias per asset, and a closing directive. It must read like a
+calm human wrote it and be scannable in under 30 seconds (CLAUDE.md §9 Type A).
+
+ATLAS never executes trades (CLAUDE.md §2) — this is a brief, not a signal.
+
+Two layers, same discipline as Sessions 1–3:
+
+  LAYER A — pure, synchronous, network-free formatting + derivation functions.
+            They take plain inputs (today's events, a day schedule, an AtlasState)
+            and return strings. Hammered in tests/test_telegram.py — no network.
+
+  LAYER B — the async side: send_telegram_message (httpx POST, never raises),
+            generate_and_send_brief (live snapshots → AtlasState → brief → send),
+            and schedule_morning_brief (APScheduler cron at 06:00 Dhaka). The
+            orchestrator (main.py, a later session) wires the scheduler for real.
+
+This session builds Telegram only — Discord is Session 6, and only the Morning
+Brief (Type A) ships here (Pre-Event / Breaking-News alerts come later).
+
+Run the live send + scheduler demo with:  python -m src.outputs.telegram
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+
+import pytz
+
+from src.collectors.calendar import get_events_for_day
+from config.settings import (
+    BTC_SYMBOL,
+    DHAKA_TZ,
+    MORNING_BRIEF_HOUR,
+    MORNING_BRIEF_MINUTE,
+    POST_EVENT_BLACKOUT_MINUTES,
+    STANDDOWN_MINUTES,
+    TELEGRAM_API_BASE,
+    XAU_SYMBOL,
+    get_secret,
+)
+from src.engine.brain import build_atlas_state
+from src.engine.session import get_day_schedule
+
+logger = logging.getLogger(__name__)
+
+# ── Display vocab (kept in lockstep with §5 / §7 / §8 values) ─────────────────
+_TIER_EMOJI: dict[int, str] = {1: "🔴", 2: "🟠", 3: "🟡"}
+_QUALITY_EMOJI: dict[str, str] = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴"}
+_BIAS_EMOJI: dict[str, str] = {"BULLISH": "🟢", "BEARISH": "🔴", "NEUTRAL": "➡️"}
+# "if hot" direction → arrow (CLAUDE.md §8 directional table).
+_DIR_ARROW: dict[str, str] = {"bullish": "↑", "bearish": "↓", "mixed": "↔"}
+
+# Inflation prints whose hot read drives the §8 BTC↓ / XAU↑ divergence.
+_DIVERGENCE_KEYWORDS = ("cpi", "pce")
+
+# A section divider (matches the §9 mock). Static template text — never escaped.
+_DIVIDER = "━" * 20
+
+# Time ranges use an en-dash; clause separators use a middle dot. Centralised so
+# every line reads identically.
+_RANGE = "–"   # en-dash, e.g. 18:00–19:00
+_DOT = "·"     # middle dot, e.g. Bullish · above VWAP
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER A — pure formatting + derivation
+# ═════════════════════════════════════════════════════════════════════════════
+def html_escape(text: str) -> str:
+    """Escape the three HTML-significant characters for Telegram HTML parse mode.
+
+    Applied to all DYNAMIC text (event names, bias reasons) before it enters the
+    message; static template markers (emoji, dividers, labels) are safe as-is.
+    ``&`` is escaped FIRST so already-escaped entities aren't double-escaped.
+    """
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _parse_dhaka(dt_str: str) -> datetime:
+    """Parse a stored ISO datetime (carries +06:00) into an aware datetime."""
+    return datetime.fromisoformat(dt_str)
+
+
+def _event_hhmm(event: dict) -> str:
+    """Dhaka HH:MM of an event from its stored datetime string."""
+    return _parse_dhaka(event["datetime_dhaka"]).strftime("%H:%M")
+
+
+def _is_divergence_event(event: dict) -> bool:
+    """True for a CPI/PCE-type print whose BTC and XAU reactions OPPOSE (§8).
+
+    The exploitable divergence (hot → BTC down WHILE XAU up) only applies to the
+    inflation family AND only when the two directions are genuinely opposed
+    (one bullish, one bearish) — a "mixed" leg doesn't qualify.
+    """
+    name = str(event.get("name", "")).lower()
+    if not any(kw in name for kw in _DIVERGENCE_KEYWORDS):
+        return False
+    legs = {event.get("btc_dir_if_hot"), event.get("xau_dir_if_hot")}
+    return legs == {"bullish", "bearish"}
+
+
+def derive_day_posture(todays_events: list[dict]) -> dict:
+    """The headline: what KIND of day this is, from today's scheduled events.
+
+    Driven by the count of Tier 1 events on the calendar today (NOT the live,
+    instantaneous stance — this is the 06:00 outlook):
+
+      • 2+ Tier 1   → "HIGH-ALERT DAY"  — multiple catalysts, trade light.
+      • exactly 1   → "CAUTIOUS DAY"    — names the event, its time + blackout.
+      • Tier 2/3 only → "NORMAL DAY"    — minor data, trade normally.
+      • nothing     → "CLEAR DAY"       — no catalysts, trade green windows.
+
+    Returns ``{"label", "emoji", "directive"}``. The directive is one or two
+    plain sentences telling Arif how to play the day; any dynamic event name in
+    it is HTML-escaped (the directive is rendered straight into the message).
+    """
+    events = todays_events or []
+    tier1 = [e for e in events if e.get("tier") == 1]
+    n1 = len(tier1)
+
+    if n1 >= 2:
+        return {
+            "label": "HIGH-ALERT DAY",
+            "emoji": "🔴",
+            "directive": (
+                f"{n1} high-impact events today — pick your spots, keep size "
+                "light, and stand down through every blackout."
+            ),
+        }
+
+    if n1 == 1:
+        ev = tier1[0]
+        when = _parse_dhaka(ev["datetime_dhaka"])
+        b_start, b_end = compute_blackout_window(when)
+        name = html_escape(ev["name"])
+        return {
+            "label": "CAUTIOUS DAY",
+            "emoji": "🟠",
+            "directive": (
+                f"High-impact {name} at {when:%H:%M}. Trade the green windows "
+                f"before it, then stand down through the blackout "
+                f"({b_start}{_RANGE}{b_end})."
+            ),
+        }
+
+    if events:
+        name = html_escape(events[0]["name"])
+        return {
+            "label": "NORMAL DAY",
+            "emoji": "🟡",
+            "directive": (
+                f"Only second-tier data today ({name}). Trade your green "
+                "windows normally."
+            ),
+        }
+
+    return {
+        "label": "CLEAR DAY",
+        "emoji": "🟢",
+        "directive": "No scheduled catalysts. Trade your green windows normally.",
+    }
+
+
+def compute_blackout_window(event_dhaka_dt: datetime) -> tuple[str, str]:
+    """Blackout span for one event as Dhaka ``(start_hhmm, end_hhmm)``.
+
+    ``[event - STANDDOWN_MINUTES, event + POST_EVENT_BLACKOUT_MINUTES]`` — e.g. an
+    18:30 event → ("18:00", "19:00"). The window is clamped to the event's own
+    calendar day so a near-midnight event never wraps to a confusing previous/next
+    day time (00:10 event → start clamps to "00:00", not "23:40").
+    """
+    start = event_dhaka_dt - timedelta(minutes=STANDDOWN_MINUTES)
+    end = event_dhaka_dt + timedelta(minutes=POST_EVENT_BLACKOUT_MINUTES)
+
+    day_start = event_dhaka_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = event_dhaka_dt.replace(hour=23, minute=59, second=0, microsecond=0)
+    start = max(start, day_start)
+    end = min(end, day_end)
+    return start.strftime("%H:%M"), end.strftime("%H:%M")
+
+
+def format_event_line(event: dict) -> str:
+    """One calendar event: time, name, the directional note, and (Tier 1) blackout.
+
+        🔴 18:30  US Core PCE Price Index (May)
+            BTC ↓ if hot · XAU ↑ if hot (divergence)
+            Blackout 18:00–19:00
+
+    The "(divergence)" tag is added only for CPI/PCE-type events whose BTC/XAU
+    reactions oppose (§8). Only Tier 1 events carry the blackout line.
+    """
+    when = _event_hhmm(event)
+    tier = event.get("tier", 3)
+    emoji = _TIER_EMOJI.get(tier, "⚪")
+    name = html_escape(event["name"])
+
+    btc_arrow = _DIR_ARROW.get(event.get("btc_dir_if_hot"), "↔")
+    xau_arrow = _DIR_ARROW.get(event.get("xau_dir_if_hot"), "↔")
+    note = f"BTC {btc_arrow} if hot {_DOT} XAU {xau_arrow} if hot"
+    if _is_divergence_event(event):
+        note += " (divergence)"
+
+    lines = [f"{emoji} {when}  {name}", f"    {note}"]
+    if tier == 1:
+        b_start, b_end = compute_blackout_window(_parse_dhaka(event["datetime_dhaka"]))
+        lines.append(f"    Blackout {b_start}{_RANGE}{b_end}")
+    return "\n".join(lines)
+
+
+def format_session_plan(day_schedule: list[dict], todays_events: list[dict]) -> str:
+    """Today's tradeable windows (Dhaka), greens led, with blackouts overlaid.
+
+    Leads with the GREEN windows (the ones he'll actually trade, with their
+    times), lists the YELLOW windows compactly by name, and omits the dead RED
+    zones (00:00–06:00, 23:00–00:00) to cut noise. ``display_quality`` is used so
+    the weekend cap (GREEN→YELLOW) is already reflected. A 🔴 BLACKOUT line is
+    appended for each Tier 1 event, labelled with the event name.
+    """
+    greens = [w for w in day_schedule if w["display_quality"] == "GREEN"]
+    yellows = [w for w in day_schedule if w["display_quality"] == "YELLOW"]
+    # RED windows (the dead zones) are intentionally omitted.
+
+    lines: list[str] = []
+    if greens:
+        listed = ", ".join(
+            f"{w['name']} {w['start']}{_RANGE}{w['end']}" for w in greens
+        )
+        lines.append(f"{_QUALITY_EMOJI['GREEN']} Best windows: {listed}")
+    else:
+        # Weekend / forced-down day — no greens to lead with; say so plainly.
+        lines.append(
+            f"{_QUALITY_EMOJI['GREEN']} No green windows today — thin liquidity, keep size light"
+        )
+    if yellows:
+        names = ", ".join(w["name"] for w in yellows)
+        lines.append(f"{_QUALITY_EMOJI['YELLOW']} Also open: {names}")
+
+    for ev in todays_events or []:
+        if ev.get("tier") == 1:
+            b_start, b_end = compute_blackout_window(_parse_dhaka(ev["datetime_dhaka"]))
+            name = html_escape(ev["name"])
+            lines.append(
+                f"{_QUALITY_EMOJI['RED']} BLACKOUT {b_start}{_RANGE}{b_end} — {name}"
+            )
+    return "\n".join(lines)
+
+
+def format_bias_line(
+    asset_label: str,
+    bias: str,
+    strength: int,
+    reason: str,
+    is_stale: bool = False,
+) -> str:
+    """One opening-bias line: ``BTC  🟢 Bullish (68) · above VWAP``.
+
+    Emoji from bias (BULLISH🟢 / BEARISH🔴 / NEUTRAL➡️). The strength number is
+    shown only for a directional lean (it's the conviction; NEUTRAL has none).
+    The reason is trimmed to its FIRST clause — the brief wants the gist, not the
+    full sentence. A stale snapshot appends "· data stale" so a frozen read is
+    never mistaken for live.
+    """
+    emoji = _BIAS_EMOJI.get(bias, "➡️")
+    word = bias.title()  # "BULLISH" → "Bullish"
+
+    head = f"{asset_label}  {emoji} {word}"
+    if bias in ("BULLISH", "BEARISH"):
+        head += f" ({strength})"
+
+    clause = (reason or "").split(",")[0].strip()
+    if clause:
+        # Lower-case just the first character for the calm, mid-sentence read
+        # ("Above VWAP" → "above VWAP"); acronyms like VWAP are untouched.
+        clause = clause[:1].lower() + clause[1:]
+        head += f" {_DOT} {html_escape(clause)}"
+    if is_stale:
+        head += f" {_DOT} data stale"
+    return head
+
+
+def _best_windows_phrase(day_schedule: list[dict]) -> str:
+    """Name the day's leading green windows for the bottom line (up to two)."""
+    greens = [w["name"] for w in day_schedule if w["display_quality"] == "GREEN"]
+    if not greens:
+        return "No green windows today"
+    if len(greens) == 1:
+        return f"Best window: {greens[0]}"
+    return f"Best windows: {greens[0]} and {greens[1]}"
+
+
+def _bottom_line(day_schedule: list[dict], todays_events: list[dict]) -> str:
+    """Closing directive: best windows + news risk + the dashboard reminder."""
+    windows = _best_windows_phrase(day_schedule)
+    tier1 = [e for e in (todays_events or []) if e.get("tier") == 1]
+    if tier1:
+        plural = "s" if len(tier1) > 1 else ""
+        news = f"Respect the {len(tier1)} blackout{plural} above."
+    else:
+        news = "No high-impact news to dodge."
+    return f"{windows}. {news} Check the dashboard before every entry."
+
+
+def format_morning_brief(
+    atlas_state: dict,
+    day_schedule: list[dict],
+    todays_events: list[dict],
+) -> str:
+    """Assemble the whole §9 Type A brief (Telegram HTML parse mode).
+
+    Order: title + date → day posture → today's events → session plan → opening
+    bias (explicitly captioned "06:00 — will evolve" so a starting read is never
+    taken as a fixed call) → bottom line. Stale snapshots are flagged on their
+    bias line. None-safe: an empty event list renders the "None scheduled" line.
+    """
+    when = _parse_dhaka(atlas_state["last_updated"])
+    posture = derive_day_posture(todays_events)
+    brief_time = f"{MORNING_BRIEF_HOUR:02d}:{MORNING_BRIEF_MINUTE:02d}"
+
+    btc = atlas_state.get("btc", {})
+    xau = atlas_state.get("xau", {})
+
+    lines: list[str] = [
+        "🌅 <b>ATLAS MORNING BRIEF</b>",
+        f"{when:%A} {_DOT} {when:%d %b %Y} {_DOT} Dhaka",
+        "",
+        _DIVIDER,
+        f"{posture['emoji']} <b>{posture['label']}</b>",
+        posture["directive"],
+        _DIVIDER,
+        "",
+        "📅 <b>TODAY'S EVENTS</b>",
+    ]
+
+    if todays_events:
+        lines.extend(format_event_line(ev) for ev in todays_events)
+    else:
+        lines.append("None scheduled — no high-impact catalysts.")
+
+    lines += [
+        "",
+        "⚡ <b>SESSION PLAN (Dhaka)</b>",
+        format_session_plan(day_schedule, todays_events),
+        "",
+        f"📊 <b>OPENING BIAS ({brief_time} — will evolve)</b>",
+        format_bias_line(
+            "BTC",
+            atlas_state["btc_bias"],
+            atlas_state["btc_bias_strength"],
+            atlas_state["btc_bias_reason"],
+            is_stale=bool(btc.get("is_stale")),
+        ),
+        format_bias_line(
+            "XAU",
+            atlas_state["xau_bias"],
+            atlas_state["xau_bias_strength"],
+            atlas_state["xau_bias_reason"],
+            is_stale=bool(xau.get("is_stale")),
+        ),
+        "",
+        _DIVIDER,
+        "📌 <b>BOTTOM LINE</b>",
+        _bottom_line(day_schedule, todays_events),
+    ]
+    return "\n".join(lines)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER B — send, generate, schedule
+# ═════════════════════════════════════════════════════════════════════════════
+def _dhaka_now() -> datetime:
+    """Current Dhaka-aware time (CLAUDE.md §2 — always tz-aware)."""
+    return datetime.now(pytz.timezone(DHAKA_TZ))
+
+
+async def send_telegram_message(text: str, *, label: str = "message") -> bool:
+    """POST one HTML message to the Telegram Bot API. Never raises.
+
+    Reads the token / chat id via settings.get_secret at call time; if either is
+    missing it logs and no-ops (returns False) so a send without credentials
+    degrades gracefully. Any network / HTTP error is caught, logged as a WARNING,
+    and returns False — a failed send must never crash the caller.
+
+    ``label`` names the message type in the log lines so this SINGLE generic sender
+    reads honestly for every caller (e.g. "Morning Brief", "breaking alert"). It has
+    no effect on the payload or the send itself — log text only.
+    """
+    token = get_secret("TELEGRAM_BOT_TOKEN")
+    chat_id = get_secret("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        logger.warning("Telegram token/chat_id missing — %s not sent (no-op).", label)
+        return False
+
+    url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    try:
+        import httpx  # lazy import — keeps the pure layer network-free
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(url, json=payload)
+        if resp.status_code == 200:
+            logger.info("Telegram %s sent (%d chars).", label, len(text))
+            return True
+        logger.warning(
+            "Telegram send failed: HTTP %s — %s", resp.status_code, resp.text[:300]
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001 — a failed send must not propagate
+        logger.warning("Telegram send error: %s", exc)
+        return False
+
+
+async def generate_and_send_brief(collector) -> bool:
+    """Build the brief from LIVE state and send it. Returns the send result.
+
+    Pulls both snapshots from the running PriceCollector, assembles the full
+    AtlasState + day schedule + today's events for the current Dhaka day, renders
+    the brief, and sends. Stale / unavailable snapshots don't block the send — the
+    events and session plan are valid regardless, and the bias lines carry the
+    "data stale" note (CLAUDE.md §11 graceful degradation).
+    """
+    now = _dhaka_now()
+    btc_snap = collector.snapshot(BTC_SYMBOL)
+    xau_snap = collector.snapshot(XAU_SYMBOL)
+
+    state = build_atlas_state(now=now, btc_snapshot=btc_snap, xau_snapshot=xau_snap)
+    day_schedule = get_day_schedule(now)
+    todays_events = get_events_for_day(now)
+
+    text = format_morning_brief(state, day_schedule, todays_events)
+    return await send_telegram_message(text, label="Morning Brief")
+
+
+def schedule_morning_brief(collector, scheduler=None):
+    """Register a daily 06:00-Dhaka generate_and_send_brief job; return the scheduler.
+
+    Configured but NOT started — the caller (the demo here, main.py later) calls
+    ``.start()`` inside a running event loop. Uses a Dhaka-timezone cron trigger
+    so the fire time is correct regardless of the host clock.
+
+    Pass an existing AsyncIOScheduler to register the job on the ONE shared ATLAS
+    scheduler (Session 7 orchestration — mirrors schedule_calendar_refresh), or omit
+    it to get a fresh Dhaka-tz scheduler (the standalone Session 4 demo path).
+    """
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from apscheduler.triggers.cron import CronTrigger
+
+    tz = pytz.timezone(DHAKA_TZ)
+    if scheduler is None:
+        scheduler = AsyncIOScheduler(timezone=tz)
+    scheduler.add_job(
+        generate_and_send_brief,
+        trigger=CronTrigger(
+            hour=MORNING_BRIEF_HOUR, minute=MORNING_BRIEF_MINUTE, timezone=tz
+        ),
+        args=[collector],
+        id="atlas_morning_brief",
+        name="ATLAS Morning Brief",
+        replace_existing=True,
+        misfire_grace_time=3600,  # tolerate a late wake-up (e.g. laptop asleep at 06:00)
+    )
+    return scheduler
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Manual live demo:  python -m src.outputs.telegram
+# ═════════════════════════════════════════════════════════════════════════════
+async def _demo() -> None:  # pragma: no cover — live network demo, not unit-tested
+    """Start the collector, seed (~20s), send ONE real brief, then prove the cron.
+
+    1. Spin up the Session 2 PriceCollector and let it seed + connect.
+    2. Print the rendered brief to the console, then send it for real — confirm it
+       lands in Telegram and reads cleanly in under 30 seconds.
+    3. Build the 06:00 scheduler, start it, and print the next fire time to prove
+       the trigger mechanism works without waiting until morning.
+    """
+    import asyncio
+
+    from src.collectors.prices import PriceCollector
+
+    collector = PriceCollector()
+    task = asyncio.create_task(collector.run())
+    scheduler = None
+    try:
+        print("Seeding + connecting to Binance (~20s)…")
+        await asyncio.sleep(20)
+
+        # Render locally first so the demo shows the message even with no creds.
+        now = _dhaka_now()
+        state = build_atlas_state(
+            now=now,
+            btc_snapshot=collector.snapshot(BTC_SYMBOL),
+            xau_snapshot=collector.snapshot(XAU_SYMBOL),
+        )
+        text = format_morning_brief(
+            state, get_day_schedule(now), get_events_for_day(now)
+        )
+        print("\n=== rendered Morning Brief (HTML) ===\n")
+        print(text)
+
+        print("\n=== sending to Telegram… ===")
+        ok = await generate_and_send_brief(collector)
+        print("send result:", "OK ✅" if ok else "FAILED ❌ (check .env token/chat_id)")
+
+        # Prove the scheduler without waiting for 06:00: start it, read next fire.
+        scheduler = schedule_morning_brief(collector)
+        scheduler.start()
+        job = scheduler.get_job("atlas_morning_brief")
+        print(f"\nScheduler armed — next Morning Brief fires at: {job.next_run_time}")
+    finally:
+        if scheduler is not None:
+            scheduler.shutdown(wait=False)
+        collector.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import asyncio
+    import sys
+
+    # Dhaka copy carries em-dashes, arrows, box-drawing — make Windows consoles
+    # UTF-8 safe (stderr too, for the WARNING/INFO log lines).
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s - %(message)s",
+    )
+    # httpx logs each request URL at INFO — and the Telegram URL embeds the bot
+    # token (/bot<TOKEN>/sendMessage). Quiet httpx so the secret never hits logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    try:
+        asyncio.run(_demo())
+    except KeyboardInterrupt:
+        pass

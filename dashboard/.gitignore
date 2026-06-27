@@ -1,0 +1,6 @@
+# ATLAS dashboard (Session 8) — Node / Vite build artifacts
+node_modules/
+dist/
+*.local
+.vite/
+npm-debug.log*

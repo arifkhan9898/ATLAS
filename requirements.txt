@@ -1,0 +1,28 @@
+# ATLAS — Python dependencies (Python 3.11+)
+# Install:  python -m pip install -r requirements.txt
+
+# ── Async collectors (Binance WS + HTTP) ──
+websockets==13.1
+httpx==0.27.2
+
+# ── Breaking-news RSS parsing (Session 6) ──
+feedparser==6.0.11
+
+# ── Backend API + WebSocket server (Session 7) ──
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+
+# ── Alerts: Telegram (Session 4) ──
+python-telegram-bot==21.9
+
+# ── Scheduling (morning brief, pre-event warnings) ──
+APScheduler==3.11.0
+
+# ── Config / environment ──
+python-dotenv==1.0.1
+
+# ── Timezone data (bundled — Windows-safe, no system tzdata needed) ──
+pytz==2024.2
+
+# ── Testing (dev) ──
+pytest==8.3.4
