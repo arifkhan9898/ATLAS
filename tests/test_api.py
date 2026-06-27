@@ -38,7 +38,9 @@ from src.outputs.api import (
     assemble_health,
     build_today_events,
     create_app,
+    event_reaction_to_alert,
     merge_breaking_alerts,
+    merge_event_reactions,
     wait_for_collector_ready,
 )
 
@@ -467,3 +469,46 @@ def test_build_current_state_includes_dashboard_enrichment():
     for ev in state["today_events"]:
         assert ev["status"] in ("done", "next", "upcoming")
         assert set(ev.keys()) == {"name", "time", "tier", "btc_dir", "xau_dir", "status"}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# event_reaction_to_alert / merge_event_reactions (T4 surface — pure helpers)
+# ═════════════════════════════════════════════════════════════════════════════
+def _reaction(level: str, msg: str = "Core CPI HOT +0.4pp beat", time: str = "18:30") -> dict:
+    """A minimal surprise-reaction dict (only the keys the helpers read)."""
+    return {"level": level, "time": time, "phrase": msg}
+
+
+def test_event_reaction_to_alert_shock_is_danger():
+    alert = event_reaction_to_alert(_reaction("SHOCK"))
+    assert alert == {"type": "DANGER", "time": "18:30", "msg": "Core CPI HOT +0.4pp beat"}
+
+
+def test_event_reaction_to_alert_non_shock_is_warning():
+    for level in ("BEAT", "STRONG"):
+        alert = event_reaction_to_alert(_reaction(level))
+        assert alert["type"] == "WARNING"
+
+
+def test_merge_event_reactions_appends_onto_feed():
+    alerts = [{"type": "INFO", "time": "17:00", "msg": "clean structure"}]
+    reactions = [_reaction("STRONG", msg="CPI reaction")]
+    merged = merge_event_reactions(alerts, reactions)
+    assert len(merged) == 2
+    assert merged[0]["msg"] == "clean structure"        # original preserved, in order
+    assert merged[1]["msg"] == "CPI reaction"
+    assert merged[1]["type"] == "WARNING"
+
+
+def test_merge_event_reactions_dedupes_by_msg():
+    # A reaction whose msg already appears in the feed is NOT appended twice.
+    alerts = [{"type": "WARNING", "time": "18:30", "msg": "dup phrase"}]
+    reactions = [_reaction("SHOCK", msg="dup phrase")]
+    merged = merge_event_reactions(alerts, reactions)
+    assert len(merged) == 1
+    assert merged[0]["msg"] == "dup phrase"
+
+
+def test_merge_event_reactions_empty_is_passthrough():
+    alerts = [{"type": "INFO", "time": "17:00", "msg": "x"}]
+    assert merge_event_reactions(alerts, []) == alerts

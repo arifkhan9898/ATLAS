@@ -52,11 +52,13 @@ from config.settings import (
     NEWS_POLL_SECONDS,
     STARTUP_READY_TIMEOUT,
     STATE_REBUILD_SECONDS,
+    SURPRISE_RECENT_WINDOW_MINUTES,
     XAU_SYMBOL,
 )
 from src.collectors.calendar import (
     get_calendar_source,
     get_events_for_day,
+    get_recent_released_events,
     refresh_calendar,
     schedule_calendar_refresh,
 )
@@ -68,6 +70,7 @@ from src.collectors.news import (
 from src.collectors.prices import PriceCollector
 from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
+from src.engine.surprise import compute_event_surprise
 from src.outputs.telegram import schedule_morning_brief
 
 logger = logging.getLogger(__name__)
@@ -276,6 +279,39 @@ def merge_breaking_alerts(brain_alerts: list[dict], breaking_items: list[dict]) 
     return merged
 
 
+def event_reaction_to_alert(reaction: dict) -> dict:
+    """Convert a surprise reaction (surprise.compute_event_surprise) to a §5 alert.
+
+    A SHOCK-level surprise is the desk's loudest scheduled signal → DANGER;
+    everything else (BEAT / STRONG) → WARNING. The reaction's pre-built ``phrase``
+    is the message and its Dhaka ``time`` (HH:MM) the alert time. Pure — mirrors
+    _breaking_item_to_alert so it is unit-testable offline.
+    """
+    return {
+        "type": "DANGER" if reaction["level"] == "SHOCK" else "WARNING",
+        "time": reaction["time"],
+        "msg": reaction["phrase"],
+    }
+
+
+def merge_event_reactions(alerts: list[dict], reactions: list[dict]) -> list[dict]:
+    """Append surprise-reaction alerts onto the feed, de-duped by msg.
+
+    Mirrors merge_breaking_alerts: each reaction becomes a §5 alert and is appended
+    unless its ``msg`` already appears, so a reaction is never shown twice. brain.py
+    stays untouched (CLAUDE.md §11) — this merge happens HERE in the orchestrator.
+    """
+    merged = list(alerts)
+    seen_msgs = {a.get("msg") for a in merged}
+    for reaction in reactions:
+        alert = event_reaction_to_alert(reaction)
+        if alert["msg"] in seen_msgs:
+            continue
+        seen_msgs.add(alert["msg"])
+        merged.append(alert)
+    return merged
+
+
 def build_today_events(
     events: list[dict], now: datetime, next_event_name: str | None
 ) -> list[dict]:
@@ -391,6 +427,20 @@ def _build_current_state(app: FastAPI) -> dict:
     state["today_events"] = build_today_events(
         get_events_for_day(now), now, state["next_event_name"]
     )
+
+    # ── Surprise-magnitude reactions (T4) ────────────────────────────────────
+    # Recently-released events whose `actual` printed → SIGNED conviction reaction
+    # (HOT CPI = BTC↓/XAU↑, COLD flips). INLINE prints carry no edge and are
+    # dropped. Merged onto the alert feed + surfaced as `event_reaction` (most
+    # recent; the list is soonest-first). Same additive seam as merge_breaking_alerts
+    # — brain.py stays pure (CLAUDE.md §11).
+    released = get_recent_released_events(now, SURPRISE_RECENT_WINDOW_MINUTES)
+    reactions = [
+        r for r in (compute_event_surprise(ev) for ev in released)
+        if r and r["level"] != "INLINE"
+    ]
+    state["active_alerts"] = merge_event_reactions(state["active_alerts"], reactions)
+    state["event_reaction"] = reactions[-1] if reactions else None
     return state
 
 
