@@ -338,6 +338,35 @@ def test_get_health_returns_valid_dict(client_app):
     assert health["dashboard_clients"] == 0     # no WS clients connected in this test
 
 
+def test_health_reads_live_collector_not_held_state():
+    """D3: /api/health must reflect the LIVE collector snapshot, not the (possibly
+    stale) held AtlasState. Seed a held state whose prices are stale, attach a
+    collector returning FRESH snapshots, and assert health reports btc not stale."""
+    from config.settings import BTC_SYMBOL, XAU_SYMBOL
+
+    app = create_app()
+    app.state.testing = True
+    holder = StateHolder()
+    # Held state's prices are STALE — if health read this, it would report stale.
+    stale_state = build_atlas_state(
+        FIXED_NOW, _snap(stale=True), _snap(price=2000.0, stale=True),
+        dxy=None, us10y=None,
+    )
+    holder.set(stale_state)
+    app.state.holder = holder
+    app.state.manager = ConnectionManager()
+    # The live collector returns FRESH (is_stale False) snapshots.
+    app.state.collector = _FakeCollector(
+        {BTC_SYMBOL: _snap(), XAU_SYMBOL: _snap(price=2000.0)}
+    )
+    with TestClient(app) as client:
+        resp = client.get("/api/health")
+        assert resp.status_code == 200
+        prices = resp.json()["prices"]
+        assert prices["btc"]["is_stale"] is False    # proves it read the live collector
+        assert prices["xau"]["is_stale"] is False
+
+
 def test_root_index_points_at_endpoints(client_app):
     client, _app = client_app
     resp = client.get("/")

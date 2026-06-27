@@ -617,8 +617,20 @@ def create_app() -> FastAPI:
         """Operational truth: status, uptime, prices, calendar source, feed health."""
         app_state = request.app.state
         held = app_state.holder.get()
-        btc_snap = (held or {}).get("btc", {}) or {}
-        xau_snap = (held or {}).get("xau", {}) or {}
+        # D3: report freshness from a LIVE collector snapshot, not the held state
+        # (which can be up to STATE_REBUILD_SECONDS old). Fall back to held when no
+        # collector exists (test mode) or a symbol is untracked.
+        collector = getattr(app_state, "collector", None)
+        if collector is not None:
+            try:
+                btc_snap = collector.snapshot(BTC_SYMBOL)
+                xau_snap = collector.snapshot(XAU_SYMBOL)
+            except KeyError:
+                btc_snap = (held or {}).get("btc", {}) or {}
+                xau_snap = (held or {}).get("xau", {}) or {}
+        else:
+            btc_snap = (held or {}).get("btc", {}) or {}
+            xau_snap = (held or {}).get("xau", {}) or {}
         health = assemble_health(
             btc_snap=btc_snap,
             xau_snap=xau_snap,
