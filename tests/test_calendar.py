@@ -384,3 +384,74 @@ def test_sync_reads_work_before_any_fetch():
     hc_event, hc_minutes = events_2026.get_next_tier1_event(now)
     assert cal_event == hc_event and cal_minutes == hc_minutes
     assert cal.get_events_for_day(now) == events_2026.get_events_for_day(now)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# get_recent_released_events (T4) — released-within-window + actual-present filter
+# ═════════════════════════════════════════════════════════════════════════════
+def _released_event(name: str, dt_iso: str, actual) -> dict:
+    """A minimal enriched-shape event for the recent-released reader tests."""
+    ev = {
+        "event_id": f"X_{name}",
+        "name": name,
+        "datetime_dhaka": dt_iso,
+        "tier": 1,
+        "forecast": "0.3%",
+        "previous": "0.2%",
+    }
+    if actual is not None:
+        ev["actual"] = actual
+    return ev
+
+
+def test_recent_released_returns_in_window_event_with_actual():
+    now = datetime(2026, 7, 14, 19, 0, tzinfo=DHAKA)        # 30 min after an 18:30 release
+    cal._calendar_cache = [
+        _released_event("Core CPI m/m", "2026-07-14T18:30:00+06:00", "0.7%"),
+    ]
+    out = cal.get_recent_released_events(now, 120)
+    assert len(out) == 1
+    assert out[0]["name"] == "Core CPI m/m"
+    assert out[0]["actual"] == "0.7%"
+
+
+def test_recent_released_excludes_future_event():
+    now = datetime(2026, 7, 14, 12, 0, tzinfo=DHAKA)        # before the 18:30 release
+    cal._calendar_cache = [
+        _released_event("Core CPI m/m", "2026-07-14T18:30:00+06:00", "0.7%"),
+    ]
+    assert cal.get_recent_released_events(now, 120) == []
+
+
+def test_recent_released_excludes_actual_none_or_empty():
+    now = datetime(2026, 7, 14, 19, 0, tzinfo=DHAKA)
+    cal._calendar_cache = [
+        _released_event("Core CPI m/m", "2026-07-14T18:30:00+06:00", None),   # no actual key
+        _released_event("Core PCE",     "2026-07-14T18:35:00+06:00", ""),     # empty actual
+    ]
+    assert cal.get_recent_released_events(now, 120) == []
+
+
+def test_recent_released_excludes_event_older_than_window():
+    now = datetime(2026, 7, 14, 21, 0, tzinfo=DHAKA)        # 150 min after 18:30
+    cal._calendar_cache = [
+        _released_event("Core CPI m/m", "2026-07-14T18:30:00+06:00", "0.7%"),
+    ]
+    assert cal.get_recent_released_events(now, 120) == []   # 150 > 120-min window
+
+
+def test_recent_released_sorted_soonest_first():
+    now = datetime(2026, 7, 14, 19, 30, tzinfo=DHAKA)
+    cal._calendar_cache = [
+        _released_event("Late",  "2026-07-14T19:00:00+06:00", "1"),
+        _released_event("Early", "2026-07-14T18:30:00+06:00", "1"),
+    ]
+    out = cal.get_recent_released_events(now, 120)
+    assert [e["name"] for e in out] == ["Early", "Late"]    # ascending datetime
+
+
+def test_recent_released_empty_on_hardcoded_fallback():
+    # The hardcoded calendar carries no `actual` key → reader returns [] by construction.
+    now = datetime(2026, 7, 14, 19, 0, tzinfo=DHAKA)
+    cal._calendar_cache = list(events_2026.EVENTS_2026)
+    assert cal.get_recent_released_events(now, 120) == []

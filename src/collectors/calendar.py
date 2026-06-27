@@ -465,6 +465,34 @@ def get_next_tier1_event(
     return (event, minutes_until)
 
 
+def get_recent_released_events(
+    now: datetime | None = None, within_minutes: int = 120
+) -> list[dict]:
+    """Cached events RELEASED in the last ``within_minutes`` that carry an ``actual``.
+
+    The surprise layer's (T4) calendar seam: returns enriched events whose Dhaka
+    datetime falls in ``[now - within_minutes, now]`` AND whose ``actual`` has been
+    populated (the live feed fills it ~30 min post-release), sorted SOONEST-FIRST
+    (most-recent release last). Mirrors get_events_for_day's cache access exactly.
+
+    ``now`` defaults to the current Dhaka time and is coerced Dhaka-aware. On the
+    hardcoded fallback this returns [] by construction — those events carry no
+    ``actual`` key, so the actual-present guard filters them all out.
+    """
+    if now is None:
+        now = _now_dhaka()
+    now = _ensure_aware_dhaka(now)
+    window_start = now - timedelta(minutes=within_minutes)
+
+    released = [
+        e
+        for e in _calendar_cache
+        if e.get("actual") not in (None, "")
+        and window_start <= _parse(e["datetime_dhaka"]) <= now
+    ]
+    return sorted(released, key=lambda e: _parse(e["datetime_dhaka"]))
+
+
 def schedule_calendar_refresh(scheduler=None):
     """Arm an APScheduler job that calls refresh_calendar every CALENDAR_REFRESH_MINUTES.
 
