@@ -48,7 +48,9 @@ SESSION_WINDOWS: dict[str, tuple[str, str, str]] = {
     "NY Close":          ("23:00", "00:00", "RED"),
 }
 
-# Valid session-quality values (used for validation across modules).
+# Valid session-quality values. Used as the validation oracle in the test suite
+# (test_config / test_brain); session.py reads SESSION_WINDOWS directly, so this set
+# is intentionally not referenced in src/ — it is the canonical vocabulary, not dead code.
 SESSION_QUALITIES = ("GREEN", "YELLOW", "RED")
 
 # ── News timing windows in minutes (CLAUDE.md §5 stance logic, §7) ───────────
