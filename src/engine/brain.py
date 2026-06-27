@@ -36,6 +36,7 @@ import pytz
 from src.collectors.calendar import get_next_tier1_event
 from config.settings import (
     ATR_SPIKE_PERCENTILE,
+    ATR_SPIKE_PERCENTILE_XAU,
     BIAS_FULL_PCT_BY_SYMBOL,
     BIAS_NEUTRAL_BAND,
     BIAS_STRONG,
@@ -107,6 +108,26 @@ def _fmt_countdown(minutes: int) -> str:
     minutes = max(0, minutes)
     hours, mins = divmod(minutes, 60)
     return f"{hours}h {mins}m" if hours else f"{mins}m"
+
+
+def _desk_volatility(
+    btc_atr_pct: float | None, xau_atr_pct: float | None
+) -> float | None:
+    """Desk-wide ATR percentile that feeds the session/stance volatility rules (T5).
+
+    BTC is the primary driver (it owns ATR_SPIKE_PERCENTILE); gold counts only once it
+    clears the higher ATR_SPIKE_PERCENTILE_XAU bar, since PAXG's thin tape can spike a
+    percentile off a single illiquid bar. Returns whichever is the binding (max) value,
+    or None when neither is available. Pure.
+    """
+    vol = btc_atr_pct
+    if (
+        xau_atr_pct is not None
+        and xau_atr_pct >= ATR_SPIKE_PERCENTILE_XAU
+        and (vol is None or xau_atr_pct > vol)
+    ):
+        vol = xau_atr_pct
+    return vol
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -420,6 +441,15 @@ def build_active_alerts(state_parts: dict) -> list[dict]:
             "msg": f"BTC ATR {btc_atr:.0f}th pct — volatility elevated, widen stops / reduce size",
         })
 
+    # ── WARNING: gold-only volatility spike (clears the higher XAU bar) — T5. ──
+    xau_atr = xau_snap.get("atr_pct", 0.0)
+    if xau_atr > ATR_SPIKE_PERCENTILE_XAU:
+        warning.append({
+            "type": "WARNING",
+            "time": now_hhmm,
+            "msg": f"XAU/PAXG ATR {xau_atr:.0f}th pct — gold volatility elevated, widen stops / reduce size",
+        })
+
     # ── SUCCESS: clean GREEN window we're actually cleared to push (stance AGGRESSIVE). ──
     if state_parts.get("stance") == "AGGRESSIVE":
         btc_bias = state_parts["btc_bias"]
@@ -482,14 +512,16 @@ def build_atlas_state(
     # 1 — next Tier 1 event + minutes until (None-safe: (None, None) when none left).
     event, minutes = get_next_tier1_event(dhaka_now)
 
-    # 2 — session slice. BTC's atr_pct is the market-volatility proxy for the
-    #     session downgrade: BTC is the dominant, most-liquid market, so its ATR
-    #     best represents "is the market hot right now" for the whole desk.
+    # 2 — session slice. Desk volatility proxy (T5): BTC drives it, and gold counts
+    #     once it clears the higher ATR_SPIKE_PERCENTILE_XAU bar — so a gold-only
+    #     volatility event can now downgrade the session, not just a BTC one.
     btc_atr_pct = btc_snapshot.get("atr_pct")
+    xau_atr_pct = xau_snapshot.get("atr_pct")
+    vol_proxy = _desk_volatility(btc_atr_pct, xau_atr_pct)
     sess = get_session_state(
         dhaka_now,
         next_tier1_minutes=minutes,
-        atr_percentile=btc_atr_pct,
+        atr_percentile=vol_proxy,
     )
 
     # 3 — per-asset bias (symbol selects the per-asset normalisation — T1/T2).
@@ -507,7 +539,7 @@ def build_atlas_state(
         btc_bias_strength=btc_bias["strength"],
         xau_bias_strength=xau_bias["strength"],
         next_tier1_minutes=minutes,
-        atr_percentile=btc_atr_pct,
+        atr_percentile=vol_proxy,
         any_stale=any_stale,
     )
 

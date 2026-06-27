@@ -89,6 +89,9 @@ CVD_MIN_MAGNITUDE_BY_SYMBOL: dict[str, float] = {XAU_SYMBOL: 1.0}
 
 # ── Volatility (CLAUDE.md §7) ────────────────────────────────────────────────
 ATR_SPIKE_PERCENTILE = 80  # ATR percentile above this = volatility spike (downgrade)
+ATR_SPIKE_PERCENTILE_XAU = 85  # gold's higher bar before its ATR counts toward desk
+                               # volatility — PAXG's thin tape can spike a percentile off
+                               # one illiquid bar, so it must clear a clearer threshold (T5)
 
 # ── News scoring (CLAUDE.md §8) ──────────────────────────────────────────────
 ALERT_SCORE_MIN = 4        # score >= this (out of 5) → immediate Telegram + Discord alert

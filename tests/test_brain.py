@@ -167,6 +167,54 @@ def test_bias_btc_cvd_gate_unaffected():
     assert "order flow" in btc["reason"]
 
 
+# ── T5: per-asset (desk) volatility proxy ────────────────────────────────────
+def test_desk_volatility_gold_counts_only_above_its_bar():
+    assert brain._desk_volatility(10.0, 90.0) == 90.0   # gold clears the higher bar
+    assert brain._desk_volatility(10.0, 82.0) == 10.0   # gold below its bar → ignored
+    assert brain._desk_volatility(95.0, 90.0) == 95.0   # BTC already binding
+    assert brain._desk_volatility(None, 90.0) == 90.0   # BTC missing, gold spikes
+    assert brain._desk_volatility(10.0, None) == 10.0   # gold missing → BTC
+
+
+def test_alerts_xau_atr_spike_warning_named():
+    # A gold-only ATR spike (>= the XAU bar) emits a named XAU volatility warning (T5).
+    now = datetime(2026, 6, 25, 18, 0, tzinfo=DHAKA)
+    alerts = brain.build_active_alerts({
+        "now": now, "session_name": "London Core", "session_quality": "YELLOW",
+        "next_event_name": None, "next_event_minutes": None, "next_event_tier": None,
+        "btc_snapshot": snap(atr_pct=10.0), "xau_snapshot": snap(atr_pct=92.0),
+        "btc_bias": {"bias": "NEUTRAL", "strength": 5},
+        "xau_bias": {"bias": "NEUTRAL", "strength": 5},
+        "stance": "CAUTIOUS",
+    })
+    assert any("XAU" in a["msg"] and a["type"] == "WARNING" for a in alerts)
+
+
+def test_assembly_xau_volatility_spike_throttles_desk():
+    # Same clean GREEN window that is AGGRESSIVE without a spike, but a GOLD-ONLY ATR
+    # spike (BTC calm) must now downgrade the desk to CAUTIOUS via the vol rule (T5).
+    now = datetime(2026, 6, 25, 18, 0, tzinfo=DHAKA)
+    state = brain.build_atlas_state(
+        now,
+        snap(price=103.0, vwap=100.0, change_1h=2.0, change_24h=6.0, cvd=12.0, atr_pct=10.0),
+        snap(price=103.0, vwap=100.0, change_1h=2.0, change_24h=6.0, cvd=12.0, atr_pct=90.0),
+    )
+    assert state["stance"] == "CAUTIOUS"
+    assert "ATR" in state["stance_reason"]
+
+
+def test_assembly_xau_marginal_atr_below_gold_bar_does_not_throttle():
+    # Gold at 82 is below the 85 XAU bar → ignored, so the clean window stays AGGRESSIVE
+    # (proves the anti-noise guard; a naive max() would have triggered at 82 > 80).
+    now = datetime(2026, 6, 25, 18, 0, tzinfo=DHAKA)
+    state = brain.build_atlas_state(
+        now,
+        snap(price=103.0, vwap=100.0, change_1h=2.0, change_24h=6.0, cvd=12.0, atr_pct=10.0),
+        snap(price=103.0, vwap=100.0, change_1h=2.0, change_24h=6.0, cvd=12.0, atr_pct=82.0),
+    )
+    assert state["stance"] == "AGGRESSIVE"
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # compute_news_risk_level
 # ═════════════════════════════════════════════════════════════════════════════
