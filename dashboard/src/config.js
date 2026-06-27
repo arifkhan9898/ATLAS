@@ -22,6 +22,11 @@ export const WS_URL = resolveWsUrl();
 // failures the status flips to "disconnected" (we keep retrying at the cap, but
 // tell the user it's down). STALE_THRESHOLD_S ≈ 2× the 30s heartbeat — one missed
 // beat is tolerated, two means the data is stale even if the socket looks open.
+//
+// COUPLING (T10): STALE_THRESHOLD_S is DERIVED from the server heartbeat
+// (STATE_REBUILD_SECONDS in config/settings.py, currently 30s) as ≈ 2×beat + 5s
+// margin. If that heartbeat changes, re-derive this value — too low makes the
+// dashboard flap STALE on healthy data; too high hides a silently-dead feed.
 export const RECONNECT_BASE_MS = 1000;
 export const RECONNECT_MAX_MS = 15000;
 export const RECONNECT_MAX_ATTEMPTS = 6;

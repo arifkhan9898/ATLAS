@@ -204,7 +204,10 @@ DISCORD_COLOR_HIGH = 0xF97316      # embed colour for a 4/5 (high) alert — ora
 # against API_HOST:API_PORT. The dashboard (Session 8) consumes /ws + /api/state.
 API_HOST = "127.0.0.1"
 API_PORT = 8000
-STATE_REBUILD_SECONDS = 30          # rebuild loop cadence — the single-writer heartbeat
+STATE_REBUILD_SECONDS = 30          # rebuild loop cadence — the single-writer heartbeat.
+                                    # COUPLING (T10): the dashboard's STALE_THRESHOLD_S
+                                    # (dashboard/src/config.js) is derived as ~2× this +
+                                    # margin — re-derive it there if you change this.
 STARTUP_READY_TIMEOUT = 20          # max seconds to wait for the price collector to seed
                                     # + go live before building the first state anyway
 NEWS_FEED_WINDOW_MINUTES = 180      # how far back dispatched breaking alerts surface on
