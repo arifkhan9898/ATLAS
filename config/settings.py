@@ -93,6 +93,24 @@ ATR_SPIKE_PERCENTILE_XAU = 85  # gold's higher bar before its ATR counts toward 
                                # volatility — PAXG's thin tape can spike a percentile off
                                # one illiquid bar, so it must clear a clearer threshold (T5)
 
+# ── Surprise-magnitude weighting (CLAUDE.md §8 — "T4 v1") ────────────────────
+# When a scheduled release prints its `actual`, surprise.py measures how far it
+# beat/missed forecast and scales conviction. The per-family DEADBAND is the
+# surprise size that equals 1 "unit" of surprise (m = |measure| / deadband):
+#   • inflation / unemployment / rate → ABSOLUTE percentage-points (pp).
+#   • nfp / gdp_advance               → RELATIVE fraction of |forecast|.
+SURPRISE_DEADBAND_BY_FAMILY: dict[str, float] = {
+    "inflation": 0.10, "unemployment": 0.10, "rate": 0.01,   # absolute pp
+    "nfp": 0.08, "gdp_advance": 0.10,                         # relative fraction
+}
+# Conviction tiers keyed on m: (m_upper_inclusive, level, multiplier). First tier
+# whose upper bound covers m wins (INLINE if m<=1, BEAT if <=2, STRONG if <=4, else SHOCK).
+SURPRISE_CONVICTION_TIERS: tuple[tuple[float, str, float], ...] = (
+    (1.0, "INLINE", 1.0), (2.0, "BEAT", 1.3), (4.0, "STRONG", 1.6), (float("inf"), "SHOCK", 2.0),
+)
+# How far back a released event is considered a "recent reaction" for the dashboard.
+SURPRISE_RECENT_WINDOW_MINUTES = 120
+
 # ── News scoring (CLAUDE.md §8) ──────────────────────────────────────────────
 ALERT_SCORE_MIN = 4        # score >= this (out of 5) → immediate Telegram + Discord alert
 
