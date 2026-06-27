@@ -111,6 +111,16 @@ def test_full_credibility_source_not_docked():
     assert out["score"] == 4
 
 
+def test_cointelegraph_weight_engages_dock():
+    # T7: Cointelegraph's new 0.75 weight (< 0.8 dock) docks a Tier-1 story one
+    # notch below its weight-0.9 score; weight 0.8 itself does NOT dock (0.8 < 0.8 False).
+    high = scorer.score_headline("fed announces rate cut", source_weight=0.9)
+    docked = scorer.score_headline("fed announces rate cut", source_weight=0.75)
+    assert docked["score"] == high["score"] - 1
+    at_threshold = scorer.score_headline("fed announces rate cut", source_weight=0.8)
+    assert at_threshold["score"] == high["score"]
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # infer_news_direction — the §8 encoding for free text (precedence respected)
 # ═════════════════════════════════════════════════════════════════════════════

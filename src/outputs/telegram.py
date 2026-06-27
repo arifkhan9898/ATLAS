@@ -39,6 +39,7 @@ from config.settings import (
     POST_EVENT_BLACKOUT_MINUTES,
     STANDDOWN_MINUTES,
     TELEGRAM_API_BASE,
+    TELEGRAM_TIMEOUT,
     XAU_SYMBOL,
     get_secret,
 )
@@ -409,7 +410,7 @@ async def send_telegram_message(text: str, *, label: str = "message") -> bool:
     try:
         import httpx  # lazy import — keeps the pure layer network-free
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=TELEGRAM_TIMEOUT) as client:
             resp = await client.post(url, json=payload)
         if resp.status_code == 200:
             logger.info("Telegram %s sent (%d chars).", label, len(text))

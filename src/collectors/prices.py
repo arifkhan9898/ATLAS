@@ -39,6 +39,7 @@ import pytz
 from config.settings import (
     ATR_PERIOD,
     BINANCE_REST_KLINES,
+    BINANCE_REST_TIMEOUT,
     BINANCE_WS_BASE,
     BTC_SYMBOL,
     DHAKA_TZ,
@@ -325,7 +326,7 @@ class PriceCollector:
         """
         import httpx
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=BINANCE_REST_TIMEOUT) as client:
             for symbol, state in self._assets.items():
                 try:
                     await self._seed_symbol(client, symbol, state)

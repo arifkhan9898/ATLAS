@@ -97,6 +97,7 @@ MORNING_BRIEF_MINUTE = 0   # …and this minute (06:00 Dhaka)
 POST_EVENT_BLACKOUT_MINUTES = 30  # blackout extends this many minutes AFTER an event
                                   # (pre-event side reuses STANDDOWN_MINUTES = 30)
 TELEGRAM_API_BASE = "https://api.telegram.org"  # Bot API host (no trailing slash)
+TELEGRAM_TIMEOUT = 15      # httpx POST timeout for the Bot API (seconds)
 
 # ── Price collector (CLAUDE.md §6, Session 2 — prices.py) ────────────────────
 # Binance market-data plumbing. PAXGUSDT is the XAUUSD proxy (§2). All values are
@@ -104,13 +105,16 @@ TELEGRAM_API_BASE = "https://api.telegram.org"  # Bot API host (no trailing slas
 KLINE_SEED_LIMIT = 288     # 5m candles seeded via REST = 24h of history (288 * 5m)
 ATR_PERIOD = 14            # True-Range ATR lookback (candles)
 SPARK_POINTS = 10          # closes in the dashboard mini-sparkline (matches §5 mock)
-STALE_SECONDS = 30         # snapshot is_stale if no message within this many seconds
-                           # (generous — PAXG trades less often than BTC)
+STALE_SECONDS = 45         # snapshot is_stale if no message within this many seconds.
+                           # Widened from 30 (== STATE_REBUILD_SECONDS) so a quiet symbol
+                           # does not flap stale at a rebuild boundary (T3). Both symbols
+                           # share one combined stream, so this is intentionally not per-asset.
 WS_BACKOFF_BASE = 1.0      # exponential reconnect backoff base (seconds)
 WS_BACKOFF_MAX = 60.0      # reconnect backoff ceiling (seconds)
 KLINE_INTERVAL = "5m"      # candle interval for both REST seed and WS stream
 BINANCE_WS_BASE = "wss://stream.binance.com:9443/stream"
 BINANCE_REST_KLINES = "https://api.binance.com/api/v3/klines"
+BINANCE_REST_TIMEOUT = 10  # httpx GET timeout for the REST kline seed (seconds)
 
 # ── Live economic calendar (CLAUDE.md §6, Session 5 — calendar.py) ────────────
 # CALENDAR_FEED_URL is the ONE external dependency this module adds. The
@@ -158,7 +162,7 @@ NEWS_FEEDS: list[tuple[str, str, float]] = [
     ("FXStreet",    "https://www.fxstreet.com/rss/news", 0.9),
     # ── Crypto ──
     ("CoinDesk",    "https://www.coindesk.com/arc/outboundfeeds/rss/", 0.85),
-    ("Cointelegraph", "https://cointelegraph.com/rss", 0.8),                                                       # crypto breadth
+    ("Cointelegraph", "https://cointelegraph.com/rss", 0.75),                                                      # crypto breadth (0.75 < dock 0.8 → docks)
 ]
 NEWS_POLL_SECONDS = 120            # monitor loop cadence (seconds)
 NEWS_DEDUP_TTL_MINUTES = 180       # recent-store retention = the dedup memory window
