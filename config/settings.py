@@ -74,6 +74,16 @@ BIAS_VWAP_FULL_PCT = 1.0       # % away from VWAP that counts as a full ±1 vote
 BIAS_MOMENTUM_FULL_PCT = 1.0   # 1h % change that counts as a full ±1 vote
 BIAS_TREND_FULL_PCT = 3.0      # 24h % change that counts as a full ±1 vote
 BIAS_NEUTRAL_BAND = 20         # strength strictly below this = NEUTRAL (no clear lean)
+# Per-asset overrides for the bias full-vote normalisation (absent symbol → BTC scalars
+# above). PAXG's smaller ranges need tighter denominators so gold's genuine moves aren't
+# compressed toward NEUTRAL (SYSTEM_ANALYSIS.md §3 / T1). Weights are unchanged, so the
+# sum-to-1 invariant and strength=|score|*100 range hold.
+BIAS_FULL_PCT_BY_SYMBOL: dict[str, dict[str, float]] = {
+    XAU_SYMBOL: {"vwap": 0.4, "momentum": 0.3, "trend": 1.5},
+}
+# Per-asset CVD magnitude floor: below this, the order-flow sign vote is suppressed (0).
+# Default 0 for unlisted symbols (BTC unchanged). PAXG value is PROVISIONAL (T2).
+CVD_MIN_MAGNITUDE_BY_SYMBOL: dict[str, float] = {XAU_SYMBOL: 1.0}
 
 # ── Volatility (CLAUDE.md §7) ────────────────────────────────────────────────
 ATR_SPIKE_PERCENTILE = 80  # ATR percentile above this = volatility spike (downgrade)

@@ -36,6 +36,7 @@ import pytz
 from src.collectors.calendar import get_next_tier1_event
 from config.settings import (
     ATR_SPIKE_PERCENTILE,
+    BIAS_FULL_PCT_BY_SYMBOL,
     BIAS_NEUTRAL_BAND,
     BIAS_STRONG,
     BIAS_MOMENTUM_FULL_PCT,
@@ -45,10 +46,13 @@ from config.settings import (
     BIAS_WEIGHT_MOMENTUM,
     BIAS_WEIGHT_TREND,
     BIAS_WEIGHT_VWAP,
+    BTC_SYMBOL,
     CAUTION_MINUTES,
+    CVD_MIN_MAGNITUDE_BY_SYMBOL,
     DHAKA_TZ,
     NEWS_MEDIUM_MINUTES,
     STANDDOWN_MINUTES,
+    XAU_SYMBOL,
 )
 from src.engine.session import get_session_state
 
@@ -108,7 +112,7 @@ def _fmt_countdown(minutes: int) -> str:
 # ═════════════════════════════════════════════════════════════════════════════
 # LAYER A — pure functions
 # ═════════════════════════════════════════════════════════════════════════════
-def compute_asset_bias(snapshot: dict) -> dict:
+def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
     """Turn one price snapshot into a directional lean (CLAUDE.md §5).
 
     Blends four weighted signals into a net score in [-1, +1]:
@@ -136,18 +140,26 @@ def compute_asset_bias(snapshot: dict) -> dict:
     cvd = snapshot.get("cvd", 0.0)
     is_stale = bool(snapshot.get("is_stale", False))
 
+    # Per-asset full-vote denominators (absent symbol → the BTC scalars in settings).
+    _ov = BIAS_FULL_PCT_BY_SYMBOL.get(symbol, {}) if symbol else {}
+    vwap_full = _ov.get("vwap", BIAS_VWAP_FULL_PCT)
+    mom_full = _ov.get("momentum", BIAS_MOMENTUM_FULL_PCT)
+    trend_full = _ov.get("trend", BIAS_TREND_FULL_PCT)
+
     # Signal 1 — VWAP position (guard divide-by-zero → neutral on missing VWAP).
     if vwap:
         vwap_pct = (price - vwap) / vwap * 100.0
-        vwap_sig = _clamp(vwap_pct / BIAS_VWAP_FULL_PCT)
+        vwap_sig = _clamp(vwap_pct / vwap_full)
     else:
         vwap_sig = 0.0
     # Signal 2 — 1h momentum (change_1h is already a percent).
-    mom_sig = _clamp(change_1h / BIAS_MOMENTUM_FULL_PCT)
+    mom_sig = _clamp(change_1h / mom_full)
     # Signal 3 — 24h trend.
-    trend_sig = _clamp(change_24h / BIAS_TREND_FULL_PCT)
-    # Signal 4 — order flow: SIGN of CVD only in v1 (see note above).
-    flow_sig = _sign(cvd)
+    trend_sig = _clamp(change_24h / trend_full)
+    # Signal 4 — order flow: SIGN of CVD only in v1, with a per-asset magnitude floor
+    # (thin PAXG flow below the floor casts no vote rather than a full ±1 — T2).
+    _cvd_floor = CVD_MIN_MAGNITUDE_BY_SYMBOL.get(symbol, 0.0) if symbol else 0.0
+    flow_sig = _sign(cvd) if abs(cvd) >= _cvd_floor else 0
 
     score = (
         BIAS_WEIGHT_VWAP * vwap_sig
@@ -480,9 +492,9 @@ def build_atlas_state(
         atr_percentile=btc_atr_pct,
     )
 
-    # 3 — per-asset bias.
-    btc_bias = compute_asset_bias(btc_snapshot)
-    xau_bias = compute_asset_bias(xau_snapshot)
+    # 3 — per-asset bias (symbol selects the per-asset normalisation — T1/T2).
+    btc_bias = compute_asset_bias(btc_snapshot, symbol=BTC_SYMBOL)
+    xau_bias = compute_asset_bias(xau_snapshot, symbol=XAU_SYMBOL)
 
     # 4 — news risk level (Tier 1 only this session — see compute_news_risk_level).
     event_tier = event["tier"] if event else None

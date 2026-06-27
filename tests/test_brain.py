@@ -131,6 +131,42 @@ def test_bias_reason_names_driving_signals_in_order():
     assert reason.index("Above VWAP") < reason.index("1h momentum")
 
 
+# ── T1: per-asset full-vote normalisation ────────────────────────────────────
+def test_bias_paxg_tighter_denominators_lift_strength():
+    # The SAME PAXG-like snapshot scores STRICTLY STRONGER with symbol="PAXGUSDT"
+    # (tighter denominators) than with the default (BTC) scalars (T1).
+    s = snap(price=100.4, vwap=100.0, change_1h=0.3, change_24h=0.8, cvd=5.0)
+    default = brain.compute_asset_bias(s)
+    paxg = brain.compute_asset_bias(s, symbol="PAXGUSDT")
+    assert paxg["strength"] > default["strength"]
+
+
+def test_bias_btc_symbol_matches_default():
+    # BTCUSDT is NOT in the override map, so it must equal the no-arg default (T1).
+    s = snap(price=100.4, vwap=100.0, change_1h=0.3, change_24h=0.8, cvd=5.0)
+    default = brain.compute_asset_bias(s)
+    btc = brain.compute_asset_bias(s, symbol="BTCUSDT")
+    assert btc == default
+
+
+# ── T2: per-asset CVD min-magnitude gate ─────────────────────────────────────
+def test_bias_paxg_small_cvd_suppresses_order_flow():
+    # PAXG floor is 1.0: abs(cvd)=0.4 < 1.0 → order-flow vote suppressed (T2).
+    s = snap(price=100.4, vwap=100.0, change_1h=0.3, change_24h=0.8, cvd=0.4)
+    paxg = brain.compute_asset_bias(s, symbol="PAXGUSDT")
+    assert "order flow" not in paxg["reason"]
+    # Default floor is 0, so the same snapshot DOES vote order flow.
+    default = brain.compute_asset_bias(s)
+    assert "order flow" in default["reason"]
+
+
+def test_bias_btc_cvd_gate_unaffected():
+    # BTCUSDT is not in the floor map (floor 0) → small CVD still votes (T2).
+    s = snap(price=100.4, vwap=100.0, change_1h=0.3, change_24h=0.8, cvd=0.4)
+    btc = brain.compute_asset_bias(s, symbol="BTCUSDT")
+    assert "order flow" in btc["reason"]
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # compute_news_risk_level
 # ═════════════════════════════════════════════════════════════════════════════
