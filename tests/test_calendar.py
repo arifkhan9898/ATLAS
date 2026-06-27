@@ -76,6 +76,20 @@ def test_parse_filters_non_usd_country():
     assert cal.parse_feed_entry(raw_eur()) is None
 
 
+def test_parse_accepts_us_country_labels():
+    # T8: country filter is now a case-insensitive membership check over US labels.
+    base = {"title": "Core CPI m/m", "date": "2026-07-14T08:30:00-04:00", "impact": "High"}
+    assert cal.parse_feed_entry({**base, "country": "US"}) is not None
+    assert cal.parse_feed_entry({**base, "country": "United States"}) is not None
+    assert cal.parse_feed_entry({**base, "country": "usd"}) is not None
+
+
+def test_parse_still_rejects_eur_after_label_widening():
+    # T8: widening to US labels must NOT start accepting non-US countries.
+    base = {"title": "German Ifo", "date": "2026-07-14T08:30:00-04:00", "impact": "High"}
+    assert cal.parse_feed_entry({**base, "country": "EUR"}) is None
+
+
 def test_parse_skips_malformed_missing_date():
     assert cal.parse_feed_entry(raw_malformed()) is None
 
@@ -137,6 +151,29 @@ def test_classify_unknown_medium_is_tier3():
     assert cal.classify_tier("Some Minor Survey", "Medium") == 3
 
 
+def test_classify_fomc_member_speaks_is_tier2():
+    # Fed-speak / governor speeches are Tier 2, NOT the Tier-1 standdown set (D1).
+    assert cal.classify_tier("FOMC Member Williams Speaks", "Low") == 2
+    assert cal.classify_tier("FOMC Member Waller Speaks", "Low") == 2
+
+
+def test_classify_curated_tier1_still_fire_after_fedspeak_guard():
+    # The guard must not regress the genuine Tier-1 standdown set (D1 + D8).
+    assert cal.classify_tier("Core PCE Price Index m/m", "High") == 1
+    assert cal.classify_tier("FOMC Statement", "High") == 1
+    assert cal.classify_tier("Federal Funds Rate", "High") == 1
+
+
+def test_classify_advance_gdp_reversed_title_is_tier1():
+    # Forex Factory titles it "Advance GDP q/q" (reversed) — must still be Tier 1 (D1).
+    assert cal.classify_tier("Advance GDP q/q", "High") == 1
+
+
+def test_classify_final_gdp_is_tier2():
+    # Only the ADVANCE GDP print earns Tier 1; Final/Prelim stay Tier 2 (D1).
+    assert cal.classify_tier("Final GDP q/q", "High") == 2
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # derive_directional_bias
 # ═════════════════════════════════════════════════════════════════════════════
@@ -158,7 +195,10 @@ def test_bias_nfp_btc_bearish_xau_mixed():
 
 
 def test_bias_growth_is_mixed():
-    assert cal.derive_directional_bias("Advance GDP q/q") == ("mixed", "mixed")
+    # D2 (INTENTIONAL): Advance GDP (strong growth) → BTC bullish / XAU bearish,
+    # matching events_2026.py. Other GDP prints stay direction-neutral.
+    assert cal.derive_directional_bias("Advance GDP q/q") == ("bullish", "bearish")
+    assert cal.derive_directional_bias("Final GDP q/q") == ("mixed", "mixed")
 
 
 def test_bias_unknown_is_mixed_no_claimed_edge():

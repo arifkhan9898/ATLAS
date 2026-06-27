@@ -109,6 +109,8 @@ BINANCE_REST_KLINES = "https://api.binance.com/api/v3/klines"
 CALENDAR_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 CALENDAR_REFRESH_MINUTES = 30      # APScheduler re-fetch cadence (minutes)
 CALENDAR_COUNTRY_FILTER = "USD"    # ATLAS is US-macro focused for BTC/XAU (§6, §8)
+CALENDAR_COUNTRY_LABELS = {"USD", "US", "UNITED STATES"}  # accepted US country labels
+                                   # (case-insensitive; hardens parse against a feed relabel)
 CALENDAR_MIN_EVENTS_SANITY = 3     # fewer live events than this → treat feed as failed
 CALENDAR_FETCH_TIMEOUT = 10        # httpx GET timeout for the feed (seconds)
 
@@ -206,7 +208,11 @@ CORS_ORIGINS = [
 # title contains them; those resolve via "fomc" / "rate decision").
 TIER_1_KEYWORDS = [
     "fomc", "cpi", "nfp", "non-farm", "nonfarm", "pce", "gdp advance",
-    "rate decision", "interest rate decision", "fed funds rate",
+    # "federal funds rate" is the exact Forex Factory rate-decision title; the bare
+    # "fed funds rate" keyword never matched it (substring mismatch), so the FOMC rate
+    # print silently fell to Tier 2. Additive — both phrasings now classify Tier 1
+    # (aligns with calendar's _RATE_KW / _TYPE_CODE_MAP, which key on "federal funds").
+    "rate decision", "interest rate decision", "fed funds rate", "federal funds rate",
     "rate cut", "rate hike",
     "etf approval", "etf denial", "war", "attack", "invasion", "hack", "exploit",
 ]

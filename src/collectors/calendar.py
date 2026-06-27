@@ -42,6 +42,7 @@ import pytz
 from config import events_2026
 from config.settings import (
     CALENDAR_COUNTRY_FILTER,
+    CALENDAR_COUNTRY_LABELS,
     CALENDAR_FEED_URL,
     CALENDAR_FETCH_TIMEOUT,
     CALENDAR_MIN_EVENTS_SANITY,
@@ -144,7 +145,8 @@ def parse_feed_entry(raw: dict) -> dict | None:
     """
     if not isinstance(raw, dict):
         return None
-    if raw.get("country") != CALENDAR_COUNTRY_FILTER:
+    country = raw.get("country")
+    if str(country or "").strip().upper() not in CALENDAR_COUNTRY_LABELS:
         return None
 
     title = raw.get("title")
@@ -187,6 +189,14 @@ def classify_tier(title: str, raw_impact: str) -> int:
     curated keywords earn a Tier 1 standdown.
     """
     text = (title or "").lower()
+    # Fed-speak / governor speeches are Tier 2 (CLAUDE.md §8), NOT the Tier-1 standdown
+    # set — even though the title contains "fomc". Guard before the substring match.
+    if "fomc member" in text or ("member" in text and "speak" in text):
+        return 2
+    # GDP Advance is the Tier-1 growth print, but Forex Factory titles it "Advance GDP
+    # q/q" (reversed) so the curated "gdp advance" keyword misses it — match order-robustly.
+    if ("gdp" in text or "gross domestic" in text) and "advance" in text:
+        return 1
     if any(kw in text for kw in TIER_1_KEYWORDS):
         return 1
     if any(kw in text for kw in TIER_2_KEYWORDS):
@@ -220,6 +230,10 @@ def derive_directional_bias(title: str) -> tuple[str, str]:
     if any(kw in text for kw in _JOBS_KW):
         return ("bearish", "mixed")
     if any(kw in text for kw in _GROWTH_KW):
+        # GDP Advance (strong growth) → BTC bullish / XAU bearish, matching events_2026.py.
+        # Other GDP prints (Final/Prelim) stay direction-neutral.
+        if "advance" in text:
+            return ("bullish", "bearish")
         return ("mixed", "mixed")
     return ("mixed", "mixed")
 
