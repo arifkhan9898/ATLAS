@@ -360,7 +360,9 @@ async def fetch_live_calendar() -> list[dict]:
             return []
         raw_entries = resp.json()
     except Exception as exc:  # noqa: BLE001 — a failed fetch must never propagate
-        logger.warning("calendar feed fetch failed: %s", exc)
+        # %r so empty-str network exceptions (httpx timeouts stringify to "") still
+        # name their type — otherwise this line ends bare at the colon.
+        logger.warning("calendar feed fetch failed: %r", exc)
         return []
 
     if not isinstance(raw_entries, list):

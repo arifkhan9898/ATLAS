@@ -155,7 +155,9 @@ async def fetch_feed(name: str, url: str, weight: float) -> list[dict]:
             return []
         parsed = feedparser.parse(resp.content)
     except Exception as exc:  # noqa: BLE001 — a dead feed must never sink the batch
-        logger.warning("news: feed %s fetch failed: %s", name, exc)
+        # %r so empty-str network exceptions (httpx timeouts stringify to "") still
+        # name their type — otherwise this line ends bare at the colon.
+        logger.warning("news: feed %s fetch failed: %r", name, exc)
         _feed_status[name] = "down"
         return []
 
