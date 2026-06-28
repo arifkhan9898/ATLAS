@@ -33,12 +33,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 from typing import Deque
+from urllib.parse import urlsplit
 
 import pytz
 
 from config.settings import (
     ATR_PERIOD,
-    BINANCE_REST_KLINES,
+    BINANCE_REST_KLINES_URLS,
     BINANCE_REST_TIMEOUT,
     BINANCE_WS_BASE,
     BTC_SYMBOL,
@@ -46,6 +47,7 @@ from config.settings import (
     KLINE_INTERVAL,
     KLINE_SEED_LIMIT,
     KLINE_SEED_LIMIT_BY_SYMBOL,
+    SEED_REPAIR_INTERVAL,
     SPARK_POINTS,
     STALE_SECONDS,
     WS_BACKOFF_BASE,
@@ -185,6 +187,14 @@ def _seed_limit(symbol: str) -> int:
     return KLINE_SEED_LIMIT_BY_SYMBOL.get(symbol, KLINE_SEED_LIMIT)
 
 
+def _rest_host_label(url: str) -> str:
+    """Netloc of a REST URL for readable log lines (e.g. 'data-api.binance.vision').
+
+    Falls back to the whole URL if it has no parseable netloc. Pure.
+    """
+    return urlsplit(url).netloc or url
+
+
 # ── Pure helper: rolling ATR distribution used for the percentile ────────────
 def _rolling_atr_series(klines: list[Kline], period: int) -> list[float]:
     """ATR sampled over each trailing (period+1)-candle window across history.
@@ -310,23 +320,71 @@ class PriceCollector:
         Each iteration: (re)seed via REST, then consume the stream until it drops.
         On drop, back off (retry_delay) and loop — the re-seed at the top of the
         next iteration repairs any gap the outage left in the rolling windows.
+
+        Alongside this, a background ``_seed_repair_loop`` self-heals a symbol whose
+        INITIAL seed failed while the WS stayed up (the reconnect re-seed only fires
+        on a drop, so without it that symbol would stay cold until one happened).
         """
+        repair = asyncio.create_task(self._seed_repair_loop())
+        try:
+            while not self._stop:
+                try:
+                    await self._seed_all()
+                    await self._consume()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — resilience: never die on errors
+                    # %r so empty-str network exceptions still name their type (see _seed_all).
+                    logger.warning(
+                        "Price stream error (attempt %d): %r", self._attempt, exc
+                    )
+                if self._stop:
+                    break
+                delay = retry_delay(self._attempt, WS_BACKOFF_BASE, WS_BACKOFF_MAX)
+                self._attempt += 1
+                logger.warning("Reconnecting to Binance in %.1fs (re-seed first)…", delay)
+                await asyncio.sleep(delay)
+        finally:
+            repair.cancel()
+            await asyncio.gather(repair, return_exceptions=True)
+
+    async def _seed_repair_loop(self) -> None:
+        """Background self-heal for a symbol left COLD by a failed initial REST seed.
+
+        The reconnect re-seed at the top of ``run`` only fires when the WS DROPS. If
+        the socket connects but a symbol's REST seed failed, that symbol's rolling
+        window stays under-seeded — atr_pct / vwap / change_24h degrade to 0 and the
+        snapshot reads stale — potentially for hours, until a disconnect happens to
+        trigger a re-seed. This loop closes that gap (CLAUDE.md §11): every
+        SEED_REPAIR_INTERVAL it re-seeds any symbol still holding too few candles to
+        even form an ATR (< ATR_PERIOD + 1). Once a host responds and a full window
+        lands (hundreds of candles), the check passes and the loop goes quiet — it
+        never touches a healthily-seeded symbol's live window.
+        """
+        import httpx
+
+        min_klines = ATR_PERIOD + 1
         while not self._stop:
-            try:
-                await self._seed_all()
-                await self._consume()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — resilience: never die on errors
-                logger.warning(
-                    "Price stream error (attempt %d): %s", self._attempt, exc
-                )
+            await asyncio.sleep(SEED_REPAIR_INTERVAL)
             if self._stop:
                 break
-            delay = retry_delay(self._attempt, WS_BACKOFF_BASE, WS_BACKOFF_MAX)
-            self._attempt += 1
-            logger.warning("Reconnecting to Binance in %.1fs (re-seed first)…", delay)
-            await asyncio.sleep(delay)
+            cold = [s for s, st in self._assets.items() if len(st.klines) < min_klines]
+            if not cold:
+                continue
+            logger.info("Seed-repair: re-seeding under-seeded symbol(s): %s", ", ".join(cold))
+            try:
+                async with httpx.AsyncClient(timeout=BINANCE_REST_TIMEOUT) as client:
+                    for symbol in cold:
+                        try:
+                            await self._seed_symbol(client, symbol, self._assets[symbol])
+                        except Exception as exc:  # noqa: BLE001 — still cold; retry next tick
+                            logger.warning(
+                                "Seed-repair failed for %s (all hosts): %r", symbol, exc
+                            )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — the repair loop must never die
+                logger.warning("Seed-repair cycle error: %r", exc)
 
     # ── Seeding (REST) ───────────────────────────────────────────────────────
     async def _seed_all(self) -> None:
@@ -343,27 +401,51 @@ class PriceCollector:
                 try:
                     await self._seed_symbol(client, symbol, state)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Seed failed for %s: %s", symbol, exc)
+                    # %r so an empty-str network exception (httpx timeouts stringify to
+                    # "") still names its type in the log — otherwise this line is blank.
+                    logger.warning("Seed failed for %s (all hosts): %r", symbol, exc)
 
     async def _seed_symbol(self, client, symbol: str, state: AssetState) -> None:
+        """Seed one symbol's kline window, trying each REST host until one responds.
+
+        api.binance.com is geo-/network-restricted in some regions while the public
+        data-api.binance.vision mirror is not — so we walk BINANCE_REST_KLINES_URLS
+        in order and seed from the first host that returns klines. If every host
+        fails, the last exception is raised to the caller (which logs + degrades that
+        one symbol — graceful degradation, CLAUDE.md §11).
+        """
         limit = _seed_limit(symbol)  # per-symbol window (gold = longer) — T6
         params = {
             "symbol": symbol,
             "interval": KLINE_INTERVAL,
             "limit": limit,
         }
-        resp = await client.get(BINANCE_REST_KLINES, params=params)
-        resp.raise_for_status()
-        rows = resp.json()
-        state.klines = deque(
-            (_parse_rest_kline(r) for r in rows), maxlen=limit
+        last_exc: Exception | None = None
+        for url in BINANCE_REST_KLINES_URLS:
+            try:
+                resp = await client.get(url, params=params)
+                resp.raise_for_status()
+                rows = resp.json()
+            except Exception as exc:  # noqa: BLE001 — try the next host before giving up
+                last_exc = exc
+                logger.debug("Seed host %s failed for %s: %r",
+                             _rest_host_label(url), symbol, exc)
+                continue
+            state.klines = deque(
+                (_parse_rest_kline(r) for r in rows), maxlen=limit
+            )
+            if state.klines:
+                # Seed last_price from the most recent close until a live trade arrives.
+                state.last_price = state.klines[-1]["close"]
+                # A successful seed is fresh data → proves liveness for the staleness guard.
+                state.last_message_time = _now_dhaka()
+            logger.info("Seeded %s with %d klines via %s",
+                        symbol, len(state.klines), _rest_host_label(url))
+            return
+        # Every host failed — surface the last error so the caller logs + degrades.
+        raise last_exc if last_exc is not None else RuntimeError(
+            "no REST kline hosts configured"
         )
-        if state.klines:
-            # Seed last_price from the most recent close until a live trade arrives.
-            state.last_price = state.klines[-1]["close"]
-            # A successful seed is fresh data → proves liveness for the staleness guard.
-            state.last_message_time = _now_dhaka()
-        logger.info("Seeded %s with %d klines", symbol, len(state.klines))
 
     # ── Streaming (WebSocket) ────────────────────────────────────────────────
     def _stream_url(self) -> str:

@@ -140,8 +140,27 @@ WS_BACKOFF_BASE = 1.0      # exponential reconnect backoff base (seconds)
 WS_BACKOFF_MAX = 60.0      # reconnect backoff ceiling (seconds)
 KLINE_INTERVAL = "5m"      # candle interval for both REST seed and WS stream
 BINANCE_WS_BASE = "wss://stream.binance.com:9443/stream"
-BINANCE_REST_KLINES = "https://api.binance.com/api/v3/klines"
-BINANCE_REST_TIMEOUT = 10  # httpx GET timeout for the REST kline seed (seconds)
+# REST seed for kline history. The PRIMARY host is Binance's public market-data
+# mirror (data-api.binance.vision) — identical /api/v3 surface, no API key, and NOT
+# geo-/network-restricted the way api.binance.com is in some regions (in the seed-
+# failure incident the WS stream stayed up while api.binance.com timed out). The
+# collector tries each host IN ORDER and seeds from the first that responds
+# (graceful degradation, CLAUDE.md §11).
+BINANCE_REST_HOSTS = [
+    "https://data-api.binance.vision",
+    "https://api.binance.com",
+]
+BINANCE_REST_KLINES_PATH = "/api/v3/klines"
+# Ordered full URLs the seed tries in turn (first reachable host wins).
+BINANCE_REST_KLINES_URLS = [host + BINANCE_REST_KLINES_PATH for host in BINANCE_REST_HOSTS]
+# Back-compat alias (the original single-URL name) → the primary host, so existing
+# imports / docs / tests that reference BINANCE_REST_KLINES still resolve.
+BINANCE_REST_KLINES = BINANCE_REST_KLINES_URLS[0]
+BINANCE_REST_TIMEOUT = 10  # httpx GET timeout PER HOST for the REST kline seed (seconds)
+SEED_REPAIR_INTERVAL = 60  # background self-heal cadence (seconds): re-seed any symbol
+                           # left COLD by a failed initial REST seed until a host
+                           # responds. Closes the "WS up but seed failed → atr/vwap cold
+                           # for hours" gap (the reconnect re-seed only fires on a WS drop).
 
 # ── Live economic calendar (CLAUDE.md §6, Session 5 — calendar.py) ────────────
 # CALENDAR_FEED_URL is the ONE external dependency this module adds. The

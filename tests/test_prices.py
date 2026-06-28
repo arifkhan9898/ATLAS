@@ -6,6 +6,8 @@ percent-change divide-by-zero guard, sparkline shape/order, and the exponential
 retry-delay clamp. Layer B (the async PriceCollector) is network code, verified in
 the live demo, not here.
 """
+import asyncio
+
 import pytest
 
 from config import settings
@@ -224,3 +226,92 @@ def test_collector_uses_per_symbol_deque_maxlen():
         c._assets[settings.XAU_SYMBOL].klines.maxlen
         == settings.KLINE_SEED_LIMIT_BY_SYMBOL[settings.XAU_SYMBOL]
     )
+
+
+# ── REST host fallback (the seed-failure fix) ────────────────────────────────
+# api.binance.com is geo-/network-restricted in some regions while the public
+# data-api.binance.vision mirror is not, so the seed walks BINANCE_REST_KLINES_URLS
+# in order. These exercise _seed_symbol with a fake async client (no network).
+class _FakeResp:
+    def __init__(self, rows, status=200):
+        self._rows = rows
+        self.status_code = status
+
+    def raise_for_status(self):
+        if self.status_code != 200:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._rows
+
+
+class _FakeClient:
+    """Async httpx-client stub: per-host-substring behavior (Exception → raise)."""
+
+    def __init__(self, behavior: dict):
+        self._behavior = behavior  # host substring → rows list OR an Exception
+        self.calls: list[str] = []
+
+    async def get(self, url, params=None):
+        self.calls.append(url)
+        for host_sub, val in self._behavior.items():
+            if host_sub in url:
+                if isinstance(val, Exception):
+                    raise val
+                return _FakeResp(val)
+        raise AssertionError(f"unexpected url in test: {url}")
+
+
+# One well-formed REST kline row: [open_time, open, high, low, close, volume, ...].
+_REST_ROW = [0, "100.0", "102.0", "99.0", "101.0", "12.5"]
+
+
+def test_rest_klines_urls_mirror_is_primary():
+    # The non-geo-restricted public mirror must be tried FIRST (the whole fix).
+    assert settings.BINANCE_REST_KLINES_URLS[0].startswith("https://data-api.binance.vision")
+    assert any("api.binance.com" in u for u in settings.BINANCE_REST_KLINES_URLS)
+    # Back-compat alias still resolves to the primary host.
+    assert settings.BINANCE_REST_KLINES == settings.BINANCE_REST_KLINES_URLS[0]
+
+
+def test_rest_host_label_returns_netloc():
+    assert prices._rest_host_label("https://data-api.binance.vision/api/v3/klines") == \
+        "data-api.binance.vision"
+    assert prices._rest_host_label("https://api.binance.com/api/v3/klines") == "api.binance.com"
+    # No netloc → falls back to the whole string (never raises).
+    assert prices._rest_host_label("not-a-url") == "not-a-url"
+
+
+def test_seed_symbol_falls_back_to_second_host_on_first_failure():
+    # First host times out (empty-str exception, as httpx does); second serves rows.
+    c = prices.PriceCollector(symbols=[settings.BTC_SYMBOL])
+    state = c._assets[settings.BTC_SYMBOL]
+    client = _FakeClient({
+        "binance.vision": TimeoutError(""),     # primary mirror "down"
+        "binance.com": [_REST_ROW],             # fallback serves one kline
+    })
+    asyncio.run(c._seed_symbol(client, settings.BTC_SYMBOL, state))
+    assert len(client.calls) == 2               # tried primary, then fallback
+    assert len(state.klines) == 1               # seeded from the fallback host
+    assert state.last_price == 101.0            # last close primed
+    assert state.last_message_time is not None  # seed proves liveness
+
+
+def test_seed_symbol_uses_first_host_and_skips_rest_on_success():
+    c = prices.PriceCollector(symbols=[settings.BTC_SYMBOL])
+    state = c._assets[settings.BTC_SYMBOL]
+    client = _FakeClient({"binance.vision": [_REST_ROW], "binance.com": [_REST_ROW]})
+    asyncio.run(c._seed_symbol(client, settings.BTC_SYMBOL, state))
+    assert len(client.calls) == 1               # primary succeeded → no fallback call
+    assert len(state.klines) == 1
+
+
+def test_seed_symbol_raises_when_every_host_fails():
+    # All hosts down → the last exception surfaces to the caller (which logs + degrades).
+    c = prices.PriceCollector(symbols=[settings.BTC_SYMBOL])
+    state = c._assets[settings.BTC_SYMBOL]
+    client = _FakeClient({"binance.vision": TimeoutError(""), "binance.com": TimeoutError("boom")})
+    with pytest.raises(TimeoutError):
+        asyncio.run(c._seed_symbol(client, settings.BTC_SYMBOL, state))
+    assert len(client.calls) == len(settings.BINANCE_REST_KLINES_URLS)  # every host tried
+    assert len(state.klines) == 0               # window left empty → repair loop will retry
