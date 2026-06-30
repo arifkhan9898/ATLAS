@@ -5,10 +5,11 @@ import { C, QUALITY_COLOR, RISK_COLOR, fmt, fmtSigned } from "../theme.js";
 // backend, so they're replaced with real fields. Every cell shows a real value or
 // "—" — never a fabricated number.
 //   DXY / US10Y : optional enrichment (None this session → "—")
-//   BTC CVD     : real, from the Session 2 collector
+//   BTC/XAU CVD : real per-asset order flow from the Session 2 collector (XAU = PAXG).
+//                 Both series are tracked independently and session-anchored.
 //   SESSION     : session_quality      NEWS RISK : news_risk_level
 //   CONNECTION  : the live socket status (honesty, same as the banner)
-export default function MacroStrip({ dxy, us10y, cvd, sessionQuality, newsRiskLevel, status, isStale }) {
+export default function MacroStrip({ dxy, us10y, cvd, xauCvd, sessionQuality, newsRiskLevel, status, isStale }) {
   let connColor = C.muted;
   let connText = "CONNECTING";
   if (status === "disconnected") {
@@ -26,11 +27,13 @@ export default function MacroStrip({ dxy, us10y, cvd, sessionQuality, newsRiskLe
   }
 
   const cvdColor = typeof cvd === "number" ? (cvd >= 0 ? C.green : C.red) : C.muted;
+  const xauCvdColor = typeof xauCvd === "number" ? (xauCvd >= 0 ? C.green : C.red) : C.muted;
 
   const items = [
     { label: "DXY", val: typeof dxy === "number" ? fmt(dxy) : "—", color: typeof dxy === "number" ? C.text : C.dim },
     { label: "US10Y", val: typeof us10y === "number" ? `${fmt(us10y)}%` : "—", color: typeof us10y === "number" ? C.text : C.dim },
     { label: "BTC CVD", val: fmtSigned(cvd), color: cvdColor },
+    { label: "XAU CVD", val: fmtSigned(xauCvd), color: xauCvdColor },
     { label: "SESSION", val: sessionQuality || "—", color: QUALITY_COLOR[sessionQuality] || C.muted },
     { label: "NEWS RISK", val: newsRiskLevel || "—", color: RISK_COLOR[newsRiskLevel] || C.muted },
     { label: "CONNECTION", val: connText, color: connColor },
