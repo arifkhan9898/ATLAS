@@ -354,3 +354,43 @@ def test_maybe_roll_session_cvd_noop_when_anchor_disabled(monkeypatch):
     c._maybe_roll_session_cvd(datetime(2026, 6, 24, 12, 0))  # would cross a boundary
     assert c._session_key is None                            # never tracked
     assert all(st.cvd == 5.0 for st in c._assets.values())   # legacy accumulate-forever
+
+
+def test_post_reset_small_cvd_is_floor_gated_for_paxg_not_btc():
+    """Integration: post-reset thin CVD stays below PAXG's floor → vote suppressed.
+
+    Chains the real path — collector session-roll (zeroes CVD) → _on_trade →
+    snapshot() → brain.compute_asset_bias — to pin the boundary transient: right
+    after a window roll, a thin trade leaves |cvd| under PAXG's 1.0 floor, so gold
+    casts NO order-flow vote (its freshly-reset sign cannot flip the bias at the
+    boundary). BTC's floor is 0, so the same tiny CVD still votes — the documented
+    asymmetry.
+    """
+    from datetime import datetime
+
+    from src.engine import brain
+
+    c = prices.PriceCollector()  # BTC + PAXG
+    for st in c._assets.values():
+        st.cvd = 100.0
+    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 0))  # records "Asia Momentum"
+    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 12, 0))  # rolls → both CVDs zeroed
+    assert all(st.cvd == 0.0 for st in c._assets.values())
+
+    # One thin post-reset buy (m=False → +qty) per symbol: net |cvd| = 0.4, which
+    # is below PAXG's 1.0 floor and above BTC's 0.0 floor.
+    for st in c._assets.values():
+        c._on_trade(st, {"p": "100.4", "q": "0.4", "m": False})
+    # snapshot() is intentionally klines-unseeded — only the CVD/floor interaction
+    # is under test, so the other bias signals are flat by construction.
+    assert c.snapshot(settings.XAU_SYMBOL)["cvd"] == pytest.approx(0.4)
+    assert c.snapshot(settings.BTC_SYMBOL)["cvd"] == pytest.approx(0.4)
+
+    paxg_bias = brain.compute_asset_bias(
+        c.snapshot(settings.XAU_SYMBOL), symbol=settings.XAU_SYMBOL
+    )
+    assert "order flow" not in paxg_bias["reason"]   # gold gated right at the boundary
+    btc_bias = brain.compute_asset_bias(
+        c.snapshot(settings.BTC_SYMBOL), symbol=settings.BTC_SYMBOL
+    )
+    assert "order flow" in btc_bias["reason"]         # BTC (floor 0) still votes

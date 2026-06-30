@@ -327,3 +327,28 @@ def test_current_window_name_coerces_naive_and_utc():
     assert session.current_window_name(datetime(2026, 6, 24, 18, 0)) == "London Core"
     # 12:00 UTC == 18:00 Dhaka → London Core.
     assert session.current_window_name(datetime(2026, 6, 24, 12, 0, tzinfo=UTC)) == "London Core"
+
+
+@pytest.mark.parametrize(
+    "hhmm, expected",
+    [
+        ("00:00", "Dead Zone"),
+        ("06:00", "Asia Open"),
+        ("09:00", "Asia Momentum"),       # not "Asia Open" which ends here
+        ("11:00", "Asia Close"),
+        ("13:00", "Pre-London"),
+        ("15:00", "London Open"),
+        ("17:30", "London Core"),
+        ("19:30", "London/NY Overlap"),
+        ("21:30", "NY Core"),
+        ("23:00", "NY Close"),
+    ],
+)
+def test_current_window_name_boundary_belongs_to_later_window(hhmm, expected):
+    # CVD session-anchors exactly when current_window_name changes, so the primitive
+    # must apply the same inclusive-start/exclusive-end rule at an EXACT boundary
+    # minute: the window that STARTS there owns it (a trade printing at 09:00 belongs
+    # to "Asia Momentum", not the "Asia Open" that ends there). Mirrors
+    # test_boundary_minute_belongs_to_later_window, but directly on the primitive.
+    minute = int(hhmm[:2]) * 60 + int(hhmm[3:])
+    assert session.current_window_name(at(minute)) == expected
