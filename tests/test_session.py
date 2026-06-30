@@ -294,3 +294,36 @@ def test_day_schedule_exactly_one_active_across_the_day():
     for minute in range(0, 1440, 13):
         schedule = session.get_day_schedule(at(minute))
         assert sum(w["status"] == "active" for w in schedule) == 1
+
+
+# ── current_window_name — the lightweight CVD-anchor primitive ───────────────
+def test_current_window_name_samples():
+    # One minute inside each window maps to that window's name.
+    cases = {
+        3 * 60: "Dead Zone",
+        7 * 60: "Asia Open",
+        10 * 60: "Asia Momentum",
+        12 * 60: "Asia Close",
+        14 * 60: "Pre-London",
+        16 * 60: "London Open",
+        18 * 60: "London Core",
+        20 * 60: "London/NY Overlap",
+        22 * 60: "NY Core",
+        23 * 60 + 30: "NY Close",
+    }
+    for minute, expected in cases.items():
+        assert session.current_window_name(at(minute)) == expected
+
+
+def test_current_window_name_agrees_with_get_session_state_all_day():
+    # The primitive must equal the full session slice's session_name everywhere.
+    for minute in range(0, 1440, 7):
+        t = at(minute)
+        assert session.current_window_name(t) == session.get_session_state(t)["session_name"]
+
+
+def test_current_window_name_coerces_naive_and_utc():
+    # Naive == Dhaka-local; an aware UTC instant converts to Dhaka first (CLAUDE.md §2).
+    assert session.current_window_name(datetime(2026, 6, 24, 18, 0)) == "London Core"
+    # 12:00 UTC == 18:00 Dhaka → London Core.
+    assert session.current_window_name(datetime(2026, 6, 24, 12, 0, tzinfo=UTC)) == "London Core"

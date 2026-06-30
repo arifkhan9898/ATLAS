@@ -236,6 +236,21 @@ def get_session_state(
     }
 
 
+def current_window_name(now: datetime) -> str:
+    """Name of the Session-1 trading window covering ``now`` (CLAUDE.md §7).
+
+    The lightweight primitive behind ``get_session_state`` — just the window
+    identity, WITHOUT the quality/downgrade pipeline. The price collector uses it to
+    session-anchor CVD (reset the running delta at each window boundary) without
+    rebuilding the whole session slice on every trade. Naive / non-Dhaka datetimes
+    are coerced to Dhaka first (CLAUDE.md §2), so it agrees with get_session_state's
+    ``session_name`` for the same instant.
+    """
+    dhaka_now = _ensure_aware_dhaka(now)
+    minute_of_day = dhaka_now.hour * 60 + dhaka_now.minute
+    return _find_window(minute_of_day)[0]
+
+
 def get_day_schedule(now: datetime, is_weekend_aware: bool = True) -> list[dict]:
     """Return all 10 windows for `now`'s Dhaka day, for the dashboard timeline.
 

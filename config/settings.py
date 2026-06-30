@@ -161,6 +161,13 @@ SEED_REPAIR_INTERVAL = 60  # background self-heal cadence (seconds): re-seed any
                            # left COLD by a failed initial REST seed until a host
                            # responds. Closes the "WS up but seed failed → atr/vwap cold
                            # for hours" gap (the reconnect re-seed only fires on a WS drop).
+# Session-anchor the running CVD: reset each symbol's Cumulative Volume Delta to 0 at
+# every Dhaka session-window boundary (CLAUDE.md §7 windows, detected via session.py),
+# so CVD measures net aggressive order flow WITHIN the current window instead of an
+# unbounded sum since process start. sign(cvd) then reflects *this window's* flow and
+# the snapshot magnitude becomes a readable per-window figure (brain stays sign-only —
+# BTC/PAXG scales still differ ~20×). False = legacy accumulate-forever (never reset).
+CVD_SESSION_ANCHOR = True
 
 # ── Live economic calendar (CLAUDE.md §6, Session 5 — calendar.py) ────────────
 # CALENDAR_FEED_URL is the ONE external dependency this module adds. The

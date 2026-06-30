@@ -315,3 +315,42 @@ def test_seed_symbol_raises_when_every_host_fails():
         asyncio.run(c._seed_symbol(client, settings.BTC_SYMBOL, state))
     assert len(client.calls) == len(settings.BINANCE_REST_KLINES_URLS)  # every host tried
     assert len(state.klines) == 0               # window left empty → repair loop will retry
+
+
+# ── _maybe_roll_session_cvd — session-anchored CVD reset (Option A) ───────────
+def test_maybe_roll_session_cvd_resets_only_on_window_change():
+    from datetime import datetime
+
+    c = prices.PriceCollector()  # BTC + PAXG
+    for st in c._assets.values():
+        st.cvd = 42.0
+
+    # First observation records the window but resets nothing (CVD already meaningful).
+    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 0))  # Asia Momentum
+    assert c._session_key == "Asia Momentum"
+    assert all(st.cvd == 42.0 for st in c._assets.values())
+
+    # Same window → no reset.
+    for st in c._assets.values():
+        st.cvd = 7.0
+    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 30))  # still Asia Momentum
+    assert c._session_key == "Asia Momentum"
+    assert all(st.cvd == 7.0 for st in c._assets.values())
+
+    # Crossing into the next window → EVERY symbol's CVD zeroes together.
+    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 12, 0))  # Asia Close
+    assert c._session_key == "Asia Close"
+    assert all(st.cvd == 0.0 for st in c._assets.values())
+
+
+def test_maybe_roll_session_cvd_noop_when_anchor_disabled(monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr(prices, "CVD_SESSION_ANCHOR", False)
+    c = prices.PriceCollector()
+    for st in c._assets.values():
+        st.cvd = 5.0
+    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 0))
+    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 12, 0))  # would cross a boundary
+    assert c._session_key is None                            # never tracked
+    assert all(st.cvd == 5.0 for st in c._assets.values())   # legacy accumulate-forever

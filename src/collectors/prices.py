@@ -43,6 +43,7 @@ from config.settings import (
     BINANCE_REST_TIMEOUT,
     BINANCE_WS_BASE,
     BTC_SYMBOL,
+    CVD_SESSION_ANCHOR,
     DHAKA_TZ,
     KLINE_INTERVAL,
     KLINE_SEED_LIMIT,
@@ -54,6 +55,10 @@ from config.settings import (
     WS_BACKOFF_MAX,
     XAU_SYMBOL,
 )
+# Pure, network-free Session-1 clock primitive — used only to detect the Dhaka
+# window boundary at which CVD session-anchors. session.py imports nothing from
+# collectors, so this is a one-directional dependency (no import cycle).
+from src.engine.session import current_window_name
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +309,9 @@ class PriceCollector:
         }
         self._attempt = 0       # current backoff attempt; reset on a sustained read
         self._stop = False      # set by stop() to break the reconnect loop
+        # Current Session-1 window name (CLAUDE.md §7). CVD resets when this changes
+        # (session-anchored CVD). None until the first message observes a window.
+        self._session_key: str | None = None
 
     # ── Public control ───────────────────────────────────────────────────────
     @property
@@ -494,6 +502,10 @@ class PriceCollector:
             state = self._assets.get(sym_part.upper())
             if state is None:
                 return  # a symbol we don't track
+            now = _now_dhaka()
+            # Session-anchor CVD: reset at a Dhaka window boundary BEFORE folding in
+            # this message's trade, so the new delta lands in the fresh window.
+            self._maybe_roll_session_cvd(now)
             if kind == "aggTrade":
                 self._on_trade(state, data)
             elif kind.startswith("kline"):
@@ -501,9 +513,39 @@ class PriceCollector:
             else:
                 return
             # ANY successfully handled message (trade OR kline) proves liveness.
-            state.last_message_time = _now_dhaka()
+            state.last_message_time = now
         except Exception as exc:  # noqa: BLE001
             logger.warning("Dropped malformed price message: %s", exc)
+
+    def _maybe_roll_session_cvd(self, now: datetime) -> None:
+        """Session-anchor CVD: zero every symbol's running delta at each window roll.
+
+        CVD is anchored to the Session-1 Dhaka windows (CLAUDE.md §7) via
+        ``current_window_name``: the running sum measures net aggressive order flow
+        WITHIN the current window, not an unbounded total since process start. So
+        ``sign(cvd)`` reflects *this window's* flow (fresh, not stuck since startup)
+        and the snapshot magnitude is a readable per-window figure.
+
+        Detection is message-driven (called from _handle_message), so the reset
+        fires on the first trade/kline after a boundary — within ~1s for BTC. The
+        first call only records the window (CVD is already 0). Set
+        CVD_SESSION_ANCHOR=False for the legacy accumulate-forever behaviour.
+        """
+        if not CVD_SESSION_ANCHOR:
+            return
+        window = current_window_name(now)
+        if self._session_key is None:
+            self._session_key = window  # first observation — nothing to reset yet
+            return
+        if window == self._session_key:
+            return
+        previous, self._session_key = self._session_key, window
+        for state in self._assets.values():
+            state.cvd = 0.0
+        logger.info(
+            "CVD-SESSION-ROLL  %s -> %s @ %s Dhaka — reset CVD to 0 for %s",
+            previous, window, now.strftime("%H:%M:%S"), ", ".join(self._symbols),
+        )
 
     def _on_trade(self, state: AssetState, data: dict) -> None:
         """aggTrade → update last price and running CVD (the §2 rule)."""
