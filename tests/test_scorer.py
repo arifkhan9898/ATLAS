@@ -244,3 +244,37 @@ def test_is_duplicate_false_below_threshold():
 def test_is_duplicate_empty_recent_is_false():
     new = scorer.normalize_headline("Fed signals rate cut")
     assert scorer.is_duplicate(new, []) is False
+
+
+# ── Real-world Tier-1 phrasings must alert (fix: keyword inflections) ─────────
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "Fed signals rate cuts ahead",
+        "Bitcoin ETF approved by SEC",
+        "Major exchange hacked overnight",
+        "exploits drain protocol of millions",
+        "missile attacks reported near border",
+    ],
+)
+def test_real_world_tier1_phrasings_score_alertable(headline):
+    # These plural/past/verb phrasings previously scored 1 (no alert). They must now
+    # classify Tier 1 and reach the alert threshold (ALERT_SCORE_MIN = 4).
+    out = scorer.score_headline(headline, 1.0)
+    assert out["tier"] == 1
+    assert out["score"] >= settings.ALERT_SCORE_MIN
+
+
+def test_etf_approved_scoring_and_direction_agree():
+    # Reconciliation: the scoring and direction layers must agree on the flagship
+    # ETF-approval catalyst (previously scoring saw Tier 3 while direction saw it).
+    headline = "Bitcoin ETF approved by SEC"
+    assert scorer.match_tier_keywords(headline)[0] == 1
+    assert scorer.infer_news_direction(headline)["theme"] == "ETF approval"
+
+
+def test_benign_headline_still_tier3_no_alert():
+    # Regression: an ordinary non-catalyst headline stays Tier 3 / score 1.
+    out = scorer.score_headline("Company reports quarterly earnings in line", 1.0)
+    assert out["tier"] == 3
+    assert out["score"] == 1

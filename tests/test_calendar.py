@@ -455,3 +455,24 @@ def test_recent_released_empty_on_hardcoded_fallback():
     now = datetime(2026, 7, 14, 19, 0, tzinfo=DHAKA)
     cal._calendar_cache = list(events_2026.EVENTS_2026)
     assert cal.get_recent_released_events(now, 120) == []
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# classify_tier — word-boundary matching (fix: no "war" inside "warehouse")
+# ═════════════════════════════════════════════════════════════════════════════
+def test_classify_tier_no_substring_false_positive():
+    # Short curated keywords must NOT fire as substrings of ordinary econ titles.
+    assert cal.classify_tier("Warehouse Inventories m/m", "Medium") != 1
+    assert cal.classify_tier("Wards Total Vehicle Sales", "Medium") != 1
+
+
+def test_classify_tier_standalone_keyword_still_tier1():
+    # A genuine standalone Tier-1 keyword still matches on the word boundary.
+    assert cal.classify_tier("War escalates in the region", "High") == 1
+    assert cal.classify_tier("Core CPI m/m", "High") == 1
+
+
+def test_classify_tier_regressions():
+    assert cal.classify_tier("Advance GDP q/q", "High") == 1      # special-case path
+    assert cal.classify_tier("PPI m/m", "Medium") == 2            # Tier 2 keyword
+    assert cal.classify_tier("Federal Funds Rate", "High") == 1   # rate decision

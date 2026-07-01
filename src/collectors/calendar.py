@@ -173,6 +173,17 @@ def parse_feed_entry(raw: dict) -> dict | None:
     }
 
 
+def _kw_match(text: str, keywords: list[str]) -> bool:
+    """True if any keyword is present on a WORD BOUNDARY (mirrors scorer._find_keywords).
+
+    Raw substring matching fired short curated keywords like "war" inside "warehouse"
+    / "wards", tiering an ordinary USD econ title as Tier 1 → a phantom RED session +
+    STANDDOWN downstream. Word boundaries (\\b...\\b) stop that; multi-word keywords
+    ("gdp advance", "federal funds rate") still match as contiguous phrases.
+    """
+    return any(re.search(rf"\b{re.escape(kw)}\b", text) for kw in keywords)
+
+
 def classify_tier(title: str, raw_impact: str) -> int:
     """ATLAS event tier (1 / 2 / 3) for one event (CLAUDE.md §8).
 
@@ -197,9 +208,9 @@ def classify_tier(title: str, raw_impact: str) -> int:
     # q/q" (reversed) so the curated "gdp advance" keyword misses it — match order-robustly.
     if ("gdp" in text or "gross domestic" in text) and "advance" in text:
         return 1
-    if any(kw in text for kw in TIER_1_KEYWORDS):
+    if _kw_match(text, TIER_1_KEYWORDS):
         return 1
-    if any(kw in text for kw in TIER_2_KEYWORDS):
+    if _kw_match(text, TIER_2_KEYWORDS):
         return 2
     return 2 if (raw_impact or "").strip().lower() == "high" else 3
 

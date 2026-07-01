@@ -285,6 +285,17 @@ TIER_1_KEYWORDS = [
     "rate decision", "interest rate decision", "fed funds rate", "federal funds rate",
     "rate cut", "rate hike",
     "etf approval", "etf denial", "war", "attack", "invasion", "hack", "exploit",
+    # Real-world BREAKING-HEADLINE inflections. scorer.match_tier_keywords matches on
+    # word boundaries, so the singular/noun forms above miss the plural/past/verb
+    # phrasings a live RSS headline actually uses ("Fed cuts rates", "ETF approved",
+    # "exchange hacked", "missile attacks"). Without these, real Tier-1 catalysts
+    # scored 1 and never alerted. Safe for calendar.classify_tier — scheduled econ
+    # titles never contain these forms.
+    "rate cuts", "rate hikes", "cut rates", "cuts rates", "hike rates", "hikes rates",
+    "raises rates", "lowers rates",
+    "etf approved", "approves etf", "etf denied", "etf rejected",
+    "hacked", "hacks", "exploits", "exploited",
+    "attacks", "invades", "missile", "airstrike",
 ]
 TIER_2_KEYWORDS = [
     "ppi", "adp", "dot plot", "treasury auction", "tariff", "tariffs",

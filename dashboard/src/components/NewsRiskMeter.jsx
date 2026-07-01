@@ -55,10 +55,13 @@ export default function NewsRiskMeter({ level, nextEvent, nextEventMinutes }) {
   const m = nextEventMinutes;
   const hasEvent = nextEvent != null;
 
+  // Comparisons use <= / > to match the backend exactly: brain.decide_stance and
+  // compute_news_risk_level fire STANDDOWN/CAUTIOUS at minutes <= 30 / <= 90 (inclusive).
+  // Strict < here made the rule dots contradict the stance banner at exactly 30 or 90.
   const rows = [
-    { label: `${STANDDOWN_MINUTES} min before Tier 1`, triggered: hasEvent && typeof m === "number" && m < STANDDOWN_MINUTES },
-    { label: `${CAUTION_MINUTES} min — reduce size`, triggered: hasEvent && typeof m === "number" && m < CAUTION_MINUTES },
-    { label: "Clean window", triggered: !hasEvent || typeof m !== "number" || m >= CAUTION_MINUTES },
+    { label: `${STANDDOWN_MINUTES} min before Tier 1`, triggered: hasEvent && typeof m === "number" && m <= STANDDOWN_MINUTES },
+    { label: `${CAUTION_MINUTES} min — reduce size`, triggered: hasEvent && typeof m === "number" && m <= CAUTION_MINUTES },
+    { label: "Clean window", triggered: !hasEvent || typeof m !== "number" || m > CAUTION_MINUTES },
   ];
 
   return (

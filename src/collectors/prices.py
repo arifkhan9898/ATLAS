@@ -69,6 +69,10 @@ Kline = dict
 
 # Candles 1h ago = 12 * 5m. change_1h compares against the close this many bars back.
 _BARS_PER_HOUR = 12
+# Candles 24h ago = 288 * 5m. change_24h compares against the OPEN this many bars back.
+# A FIXED offset (not klines[0]) so gold's longer 48h deque (576 bars, T6) reports a
+# true 24h change like BTC's 288-bar deque, instead of a 48h change under a 24h label.
+_BARS_PER_DAY = 288
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -610,8 +614,14 @@ class PriceCollector:
         else:
             ref_1h = klines[0]["close"]
         change_1h = compute_change_pct(current, ref_1h)
-        # change_24h: vs the OPEN of the oldest held candle (~24h ago).
-        change_24h = compute_change_pct(current, klines[0]["open"])
+        # change_24h: vs the OPEN of the bar ~24h ago (fixed 288-bar offset). Falls back
+        # to the oldest held candle when fewer than a day of bars exist. The fixed offset
+        # (not klines[0]) keeps gold's 48h deque from reporting a 48h move under "24h".
+        if len(klines) > _BARS_PER_DAY:
+            ref_24h = klines[-(_BARS_PER_DAY + 1)]["open"]
+        else:
+            ref_24h = klines[0]["open"]
+        change_24h = compute_change_pct(current, ref_24h)
 
         atr = compute_atr(klines, ATR_PERIOD)
         atr_pct = compute_atr_percentile(atr, _rolling_atr_series(klines, ATR_PERIOD))

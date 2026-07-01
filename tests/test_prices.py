@@ -394,3 +394,35 @@ def test_post_reset_small_cvd_is_floor_gated_for_paxg_not_btc():
         c.snapshot(settings.BTC_SYMBOL), symbol=settings.BTC_SYMBOL
     )
     assert "order flow" in btc_bias["reason"]         # BTC (floor 0) still votes
+
+
+# ── change_24h uses a fixed 24h offset (fix: gold's 48h deque ≠ 48h change) ───
+def test_change_24h_uses_fixed_24h_offset_not_deque_floor():
+    from collections import deque
+
+    c = prices.PriceCollector(symbols=[settings.XAU_SYMBOL])
+    st = c._assets[settings.XAU_SYMBOL]
+    # 300 bars (> _BARS_PER_DAY=288) with distinct opens so the reference is identifiable.
+    bars = [kline(high=100 + i, low=100 + i, close=100 + i, open_=100 + i, open_time=i)
+            for i in range(300)]
+    st.klines = deque(bars, maxlen=576)   # gold's 48h window
+    st.last_price = 500.0                  # 'current'
+
+    snap = c.snapshot(settings.XAU_SYMBOL)
+    ref_fixed = bars[-(prices._BARS_PER_DAY + 1)]["open"]   # the bar ~24h ago
+    assert snap["change_24h"] == pytest.approx(prices.compute_change_pct(500.0, ref_fixed))
+    # It must NOT anchor to the oldest held bar (that was the 48h bug for gold).
+    assert snap["change_24h"] != pytest.approx(prices.compute_change_pct(500.0, bars[0]["open"]))
+
+
+def test_change_24h_falls_back_to_oldest_when_under_a_day():
+    from collections import deque
+
+    c = prices.PriceCollector(symbols=[settings.BTC_SYMBOL])
+    st = c._assets[settings.BTC_SYMBOL]
+    bars = [kline(high=100 + i, low=100 + i, close=100 + i, open_=100 + i, open_time=i)
+            for i in range(50)]   # < 288 → oldest-candle fallback (BTC behaviour intact)
+    st.klines = deque(bars, maxlen=288)
+    st.last_price = 200.0
+    snap = c.snapshot(settings.BTC_SYMBOL)
+    assert snap["change_24h"] == pytest.approx(prices.compute_change_pct(200.0, bars[0]["open"]))
