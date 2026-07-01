@@ -258,3 +258,44 @@ def test_surprise_sign_field_is_raw_difference():
     assert r["surprise"] == pytest.approx(0.4)
     r2 = compute_event_surprise(_ev("Non-Farm Payrolls", "150K", "250K"))
     assert r2["surprise"] == pytest.approx(100000.0)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# beat/miss phrase follows the STRONG side, not raw sign (fix #11)
+# ═════════════════════════════════════════════════════════════════════════════
+def test_unemployment_hot_phrase_reads_beat_not_miss():
+    # LOWER unemployment = strong labor = HOT → the phrase must read "beat", not the
+    # self-contradictory "miss" that keying off raw sign produced.
+    r = compute_event_surprise(_ev("Unemployment Rate", "4.0%", "3.6%"))
+    assert r is not None and r["hot_cold"] == "HOT"
+    assert "beat" in r["phrase"] and "miss" not in r["phrase"]
+
+
+def test_unemployment_cold_phrase_reads_miss():
+    r = compute_event_surprise(_ev("Unemployment Rate", "4.0%", "4.4%"))
+    assert r is not None and r["hot_cold"] == "COLD"
+    assert "miss" in r["phrase"] and "beat" not in r["phrase"]
+
+
+def test_inflation_hot_phrase_still_reads_beat():
+    # Regression: a hot CPI (raw>0, strong) still says "beat".
+    r = compute_event_surprise(_ev("Core CPI m/m", "0.3%", "0.7%"))
+    assert r is not None and r["hot_cold"] == "HOT"
+    assert "beat" in r["phrase"]
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Zero-forecast guard for relative families (fix #13)
+# ═════════════════════════════════════════════════════════════════════════════
+def test_zero_forecast_relative_family_is_noop():
+    # A zero forecast makes the RELATIVE surprise undefined — no-op rather than a
+    # bogus SHOCK / absurd "%".
+    assert compute_event_surprise(_ev("US GDP Advance (Q2)", "0.0%", "0.5%")) is None
+    assert compute_event_surprise(_ev("Non-Farm Payrolls", "0K", "225K")) is None
+
+
+def test_zero_forecast_pp_family_still_grades():
+    # pp families (inflation/rate/unemployment) never divide by forecast, so a 0.0%
+    # forecast still grades normally — the guard is relative-family only.
+    r = compute_event_surprise(_ev("Core CPI m/m", "0.0%", "0.3%"))
+    assert r is not None and r["hot_cold"] == "HOT"

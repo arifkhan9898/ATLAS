@@ -180,6 +180,46 @@ def match_tier_keywords(text: str) -> tuple[int, list[str]]:
 # ═════════════════════════════════════════════════════════════════════════════
 # Scoring + direction
 # ═════════════════════════════════════════════════════════════════════════════
+# Synonym clusters within TIER_1_KEYWORDS that name ONE underlying event. The
+# "two independent Tier-1 catalysts → score 5" rule must count distinct EVENTS,
+# not distinct keyword strings — otherwise a single event matching several of its
+# own synonyms ("Federal funds rate decision" → "rate decision" + "federal funds
+# rate") wrongly inflates 4 → 5. Every TIER_1_KEYWORD MUST appear here (a guard
+# test asserts it); _distinct_tier1_events also falls back to the keyword itself.
+_TIER1_EVENT_GROUP: dict[str, str] = {
+    # Fed rate decision + its outcomes — one FOMC meeting is one policy signal.
+    "fomc": "fed_rate", "rate decision": "fed_rate",
+    "interest rate decision": "fed_rate", "fed funds rate": "fed_rate",
+    "federal funds rate": "fed_rate", "rate cut": "fed_rate", "rate hike": "fed_rate",
+    "rate cuts": "fed_rate", "rate hikes": "fed_rate", "cut rates": "fed_rate",
+    "cuts rates": "fed_rate", "hike rates": "fed_rate", "hikes rates": "fed_rate",
+    "raises rates": "fed_rate", "lowers rates": "fed_rate",
+    # Payrolls.
+    "nfp": "nfp", "non-farm": "nfp", "nonfarm": "nfp",
+    # ETF decision (approval or denial names the same catalyst).
+    "etf approval": "etf", "etf denial": "etf", "etf approved": "etf",
+    "approves etf": "etf", "etf denied": "etf", "etf rejected": "etf",
+    # One geopolitical conflict.
+    "war": "geo", "attack": "geo", "attacks": "geo", "invasion": "geo",
+    "invades": "geo", "missile": "geo", "airstrike": "geo",
+    # One exchange hack / exploit.
+    "hack": "hack", "hacked": "hack", "hacks": "hack",
+    "exploit": "hack", "exploits": "hack", "exploited": "hack",
+    # Distinct standalone catalysts — each its own event.
+    "cpi": "cpi", "pce": "pce", "gdp advance": "gdp advance",
+}
+
+
+def _distinct_tier1_events(matched: list[str]) -> int:
+    """Count DISTINCT underlying events among matched Tier-1 keywords.
+
+    Synonyms of one event collapse via ``_TIER1_EVENT_GROUP`` so the "two
+    independent catalysts → 5" rule isn't tripped by one event matching several of
+    its own synonyms. Unlisted keywords fall back to being their own event.
+    """
+    return len({_TIER1_EVENT_GROUP.get(kw, kw) for kw in matched})
+
+
 def score_headline(text: str, source_weight: float) -> dict:
     """Deterministic 1–5 severity for one headline.
 
@@ -198,8 +238,8 @@ def score_headline(text: str, source_weight: float) -> dict:
     """
     tier, matched = match_tier_keywords(text)
     base = _TIER_BASE_SCORE[tier]
-    if tier == 1 and len(set(matched)) >= 2:
-        base = 5  # two independent Tier-1 catalysts in one headline → max severity
+    if tier == 1 and _distinct_tier1_events(matched) >= 2:
+        base = 5  # two INDEPENDENT Tier-1 catalysts (synonyms collapse) → max severity
     if source_weight < SOURCE_CREDIBILITY_DOCK:
         base = max(1, base - 1)
     score = max(1, min(5, base))

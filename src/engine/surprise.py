@@ -208,7 +208,13 @@ def compute_event_surprise(event: dict) -> dict | None:
 
     # MEASURE — unit-aware so families are conviction-comparable.
     if family in ("nfp", "gdp_advance"):
-        measure = raw / abs(forecast_f) if forecast_f != 0 else raw
+        # Relative surprise is undefined against a zero forecast. Degrading to the
+        # raw absolute (old behaviour) fed a large count into the RELATIVE deadband
+        # → a bogus SHOCK + absurd "%" (e.g. GDP forecast "0.0%" → "+50%"). No-op
+        # instead — consistent with the module's other None guards; can't grade it.
+        if forecast_f == 0:
+            return None
+        measure = raw / abs(forecast_f)
     else:
         measure = raw  # percentage-points
 
@@ -238,7 +244,10 @@ def compute_event_surprise(event: dict) -> dict | None:
         surprise_str = f"{raw:+.1f}pp"
     else:  # relative families render the % miss/beat vs forecast
         surprise_str = f"{measure * 100:+.0f}%"
-    beat_miss = "in line" if level == "INLINE" else ("beat" if raw > 0 else "miss")
+    # "beat"/"miss" follows the family's STRONG side (not the raw sign), so an
+    # inverted-polarity unemployment print — LOWER rate = stronger labor = HOT —
+    # reads "beat", not the self-contradictory "miss" (and COLD reads "miss").
+    beat_miss = "in line" if level == "INLINE" else ("beat" if strong else "miss")
     conviction_word = _CONVICTION_WORD[level]
     phrase = (
         f"{name} {hot_cold} {surprise_str} {beat_miss} → "

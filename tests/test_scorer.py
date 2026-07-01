@@ -278,3 +278,37 @@ def test_benign_headline_still_tier3_no_alert():
     out = scorer.score_headline("Company reports quarterly earnings in line", 1.0)
     assert out["tier"] == 3
     assert out["score"] == 1
+
+
+# ── Score-5 counts distinct EVENTS, not synonym keyword strings (fix #4) ──────
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "Federal funds rate decision announced",   # rate decision + federal funds rate
+        "FOMC delivers a rate cut",                # fomc + rate cut (all fed_rate)
+        "ETF approved and ETF denied same day",    # both etf group
+    ],
+)
+def test_synonym_keywords_do_not_inflate_to_5(headline):
+    out = scorer.score_headline(headline, 1.0)
+    assert out["tier"] == 1
+    assert out["score"] == 4   # ONE event via synonyms → stays 4, not 5
+
+
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "CPI surges as war escalates",             # inflation + geo
+        "Bitcoin ETF approved as exchange hacked", # etf + hack
+        "CPI hot as Fed cuts rates",               # inflation + fed_rate
+    ],
+)
+def test_two_distinct_events_still_score_5(headline):
+    assert scorer.score_headline(headline, 1.0)["score"] == 5
+
+
+def test_every_tier1_keyword_is_grouped():
+    # Guard: the synonym map must cover every Tier-1 keyword, else _distinct_tier1_events
+    # silently falls back to per-keyword and a synonym pair could re-inflate to 5.
+    for kw in settings.TIER_1_KEYWORDS:
+        assert kw in scorer._TIER1_EVENT_GROUP, f"{kw!r} missing from _TIER1_EVENT_GROUP"
