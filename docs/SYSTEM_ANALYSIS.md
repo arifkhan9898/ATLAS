@@ -209,17 +209,17 @@ def compute_cvd_delta(quantity, is_buyer_maker):
 - `is_buyer_maker=True` (buyer is passive maker → seller aggressive → selling pressure) → `-quantity`.
 - `is_buyer_maker=False` (buyer is the aggressor → buying pressure) → `+quantity`.
 
-The running CVD accumulates per-asset on every `aggTrade`. The trade handler reads Binance field `"m"` as `is_buyer_maker` and does `state.cvd += compute_cvd_delta(quantity, is_buyer_maker)`. CVD is **session-anchored** (Option A): `_maybe_roll_session_cvd` resets it to `0.0` at every Dhaka session-window boundary (the CLAUDE.md §7 windows, detected via `session.current_window_name`), so it measures net aggressive order flow *within the current window* rather than an unbounded sum since process start. Within a window it oscillates (rises on net buying, falls on net selling); a REST re-seed on reconnect does **not** reset it (the anchor is the session clock, not the seed). Gate with `CVD_SESSION_ANCHOR` (default `True`; `False` = legacy accumulate-forever).
+The CVD is **derived from the klines' taker-buy volume** (Option C), not a per-trade running sum. Per candle, aggressive-BUY volume is Binance's taker-buy base volume and aggressive-SELL volume is `volume - taker_buy_base`, so the signed contribution is `2*taker_buy_base - volume` (`compute_kline_cvd`) — the same §2 sign convention as `compute_cvd_delta` (retained as the canonical per-trade reference). `snapshot()` sums this over the candles since the current Dhaka §7 window opened (`session.current_window_open`), so CVD measures net aggressive order flow *within the current window*. Because klines are REST-seedable and re-seeded on every reconnect, CVD is a **pure function of the held candles** — it reconstructs identically after a WS outage (**gap-proof**). Gate with `CVD_SESSION_ANCHOR` (default `True`; `False` = sum the whole held ~24-48h window).
 
 | Property | Value | Source |
 |---|---|---|
-| Sign rule | `True` → `-qty`, `False` → `+qty` | `compute_cvd_delta` |
-| Accumulation | running sum on every aggTrade | `_on_trade` |
-| Reset behaviour | session-anchored — reset to 0 at each Dhaka §7 window boundary (Option A); survives re-seed within a window | `_maybe_roll_session_cvd`, `CVD_SESSION_ANCHOR` |
+| Sign rule | taker-buy → `+`, taker-sell → `-` (matches compute_cvd_delta) | `compute_kline_cvd` |
+| Accumulation | sum of `2*taker_buy_base - volume` over the current-window candles | `snapshot`, `compute_kline_cvd` |
+| Anchor / reset | session-anchored by window filtering — only candles since the §7 window open count (Option C); gap-proof (pure function of re-seedable klines) | `current_window_open`, `CVD_SESSION_ANCHOR` |
 
-**KNOWN LIMITATION — CVD is sign-only downstream.** The bias engine consumes only `sign(cvd)`, never magnitude (see §2.6), because BTC and PAXG CVD scales differ ~20×. Session-anchoring (Option A) bounds CVD to the current window and makes the snapshot magnitude a readable per-window figure, but the cross-asset scale gap keeps the bias sign-only.
+**KNOWN LIMITATION — CVD is sign-only downstream.** The bias engine consumes only `sign(cvd)`, never magnitude (see §2.6), because BTC and PAXG CVD scales differ ~20×. Session-anchoring (Option C) bounds CVD to the current window and makes the snapshot magnitude a readable per-window figure, but the cross-asset scale gap keeps the bias sign-only.
 
-**KNOWN LIMITATION — CVD undercounts across a WS reconnect.** aggTrades have no REST backfill, so trades printing during a WebSocket outage are permanently missing from the running sum. If the outage does not cross a session-window boundary (so `_maybe_roll_session_cvd` doesn't zero it), post-reconnect CVD = pre-outage partial sum + post-reconnect trades — an undercount of the current window's true flow. Impact is bounded (the §2 sign rule is never inverted; the bias uses sign-only behind a per-asset magnitude floor) and it self-heals at the next window roll. Intentionally left as-is: the only "repair" — resetting CVD on reconnect — would discard valid pre-outage flow, which is strictly worse.
+**RESOLVED (Option C) — the WS-reconnect undercount.** Earlier (running-sum) CVD lost trades that printed during a WS outage (aggTrades have no REST backfill). Deriving CVD from the re-seedable klines removes this: a reconnect re-seed reconstructs the window's CVD exactly, so there is no gap to undercount.
 
 ---
 
