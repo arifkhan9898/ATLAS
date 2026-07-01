@@ -260,7 +260,11 @@ async def poll_once(first_pass: bool) -> list[dict]:
             continue  # stale headline (caught up on history) — seeded, never alerted
         if first_pass:
             continue  # SILENT SEED — poll one alerts on nothing
-        if scored["score"] >= ALERT_SCORE_MIN:
+        # Gate: score >= threshold AND a genuine directional edge on BTC or XAU. An
+        # all-Mixed headline carries no tradeable lean → it is generic noise, which
+        # §9 forbids ("alerts must be strategy-specific, never generic").
+        has_edge = direction["btc"] != "mixed" or direction["xau"] != "mixed"
+        if scored["score"] >= ALERT_SCORE_MIN and has_edge:
             # Record dispatched from the ACTUAL delivery result — a total send failure
             # (both channels down) must NOT show on the dashboard as a delivered alert.
             item["dispatched"] = await dispatch_breaking_alert(item)

@@ -491,3 +491,10 @@ def test_merge_dedups_duplicate_live_rows():
     assert same[0]["actual"] == "0.9%"             # the LAST (revised) row wins
     ids = [e["event_id"] for e in merged]
     assert len(ids) == len(set(ids))               # no duplicate event_ids overall
+
+
+def test_classify_tier_adp_is_tier2_not_tier1():
+    # "ADP Non-Farm Employment Change" contains the Tier-1 keyword "non-farm", but ADP
+    # is the private-payrolls preview (Tier 2, §8) — only the govt NFP earns Tier 1.
+    assert cal.classify_tier("ADP Non-Farm Employment Change", "High") == 2
+    assert cal.classify_tier("US Non-Farm Payrolls", "High") == 1   # the real NFP stays T1

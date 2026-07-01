@@ -312,3 +312,52 @@ def test_every_tier1_keyword_is_grouped():
     # silently falls back to per-keyword and a synonym pair could re-inflate to 5.
     for kw in settings.TIER_1_KEYWORDS:
         assert kw in scorer._TIER1_EVENT_GROUP, f"{kw!r} missing from _TIER1_EVENT_GROUP"
+
+
+# ── NOISE-REDUCTION gates: real over-alerting headlines are now suppressed ────
+# These are ACTUAL headlines pulled from the live Discord alert stream (each had
+# fired at 4/5). They must now score below the alert threshold.
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "France June preliminary CPI +1.8% vs +2.1% y/y expected",          # foreign macro
+        "Germany annual CPI inflation softens to 2.3% in June",             # foreign macro
+        "Italy June preliminary CPI +3.0% vs +3.1% y/y expected",           # foreign macro
+        "Lagarde says ECB rate hike was based on projections, not risk",    # ECB, not Fed
+        "Polish Zloty: Rate hike bets vanish as inflation falls",           # foreign + commentary
+        "United States Dollar Index strengthens above 101.00 on Fed rate hike bets",  # commentary
+        "US JOLTS Job Openings expected to show strong labor demand, endorsing Fed rate hike bets",
+        "Gold slides to near 8-mth low as rate hike jitters weigh",         # commentary
+        "S&P 500, Nasdaq set for best quarter since 2020 despite Iran war", # market-wrap
+        "Japan business mood improves despite Middle East war, BOJ survey shows",
+    ],
+)
+def test_noise_headlines_demoted_below_alert(headline):
+    assert scorer.score_headline(headline, 1.0)["score"] < settings.ALERT_SCORE_MIN
+
+
+@pytest.mark.parametrize(
+    "headline",
+    [
+        "US CPI comes in hotter than expected at 3.5%",   # US + event → still alerts
+        "Fed cuts rates by 25bps in surprise decision",
+        "Federal Funds Rate held at 5.25%",               # inherently US
+        "Bitcoin ETF approved by SEC",                    # global catalyst
+        "Major exchange hacked, user funds drained",
+        "Iran launches missile attack on US base",        # geopolitical event
+    ],
+)
+def test_genuine_events_still_alertable(headline):
+    assert scorer.score_headline(headline, 1.0)["score"] >= settings.ALERT_SCORE_MIN
+
+
+def test_hawkish_theme_negated_reads_mixed_not_bearish():
+    # The wrong-direction bug: "rate hike bets vanish" fired the keyword but the context
+    # reverses it → Mixed, not a false bearish call.
+    d = scorer.infer_news_direction("Polish Zloty: Rate hike bets vanish as inflation falls")
+    assert d["btc"] == "mixed" and d["xau"] == "mixed"
+
+
+def test_hawkish_theme_unnegated_stays_bearish():
+    d = scorer.infer_news_direction("Fed hikes rates, signals more tightening")
+    assert d["btc"] == "bearish"

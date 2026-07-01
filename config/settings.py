@@ -232,10 +232,10 @@ SOURCE_CREDIBILITY_DOCK = 0.8      # source_weight < this docks the keyword scor
 # 1) COMMENTARY: a headline discussing "bets"/"expectations" about an event, or a
 #    market-wrap ("set for", "despite ... war"), is anticipation/opinion, NOT the event.
 NEWS_COMMENTARY_QUALIFIERS: tuple[str, ...] = (
-    "bet", "bets", "wagers", "expectation", "expectations", "expected", "jitters",
-    "odds", "forecast", "outlook", "ahead of", "poised", "on track", "set for",
-    "priced in", "speculation", "anticipation", "await", "awaits", "preview",
-    "eyes", "despite", "ramp up",
+    "bet", "bets", "wagers", "expectations", "expected to", "jitters", "odds",
+    "outlook", "ahead of", "poised", "on track", "set for", "priced in",
+    "speculation", "anticipation", "await", "awaits", "preview", "eyes", "despite",
+    "ramp up",
 )
 # 2) US-relevance markers. The geo-sensitive macro keywords below earn Tier 1 ONLY when
 #    the headline is US-relevant — otherwise European/Asian macro (French/German/Italian

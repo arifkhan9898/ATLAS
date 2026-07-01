@@ -204,6 +204,11 @@ def classify_tier(title: str, raw_impact: str) -> int:
     # set — even though the title contains "fomc". Guard before the substring match.
     if "fomc member" in text or ("member" in text and "speak" in text):
         return 2
+    # ADP is the PRIVATE-payrolls preview (Tier 2, §8), but its Forex Factory title
+    # "ADP Non-Farm Employment Change" contains "non-farm" (a Tier-1 keyword). Guard to
+    # Tier 2 so only the government NFP earns the Tier-1 standdown.
+    if "adp" in text:
+        return 2
     # GDP Advance is the Tier-1 growth print, but Forex Factory titles it "Advance GDP
     # q/q" (reversed) so the curated "gdp advance" keyword misses it — match order-robustly.
     if ("gdp" in text or "gross domestic" in text) and "advance" in text:

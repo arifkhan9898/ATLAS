@@ -32,9 +32,14 @@ from __future__ import annotations
 import re
 
 from config.settings import (
+    ALERT_SCORE_MIN,
     DEDUP_SIMILARITY_THRESHOLD,
+    NEWS_COMMENTARY_QUALIFIERS,
+    NEWS_DIRECTION_NEGATORS,
+    NEWS_GEO_SENSITIVE_TIER1,
     NEWS_KEYWORD_EXCLUSIONS,
     NEWS_STOPWORDS,
+    NEWS_US_TOKENS,
     SOURCE_CREDIBILITY_DOCK,
     TIER_1_KEYWORDS,
     TIER_2_KEYWORDS,
@@ -113,6 +118,12 @@ _NEWS_THEMES: tuple[tuple[str, tuple[str, ...], tuple[str, str, str]], ...] = (
      (_MIXED, _BULLISH, _BULLISH)),
 )
 
+# Hawkish (BTC-bearish) themes whose directional read is VOIDED when a dovish /
+# negation token co-occurs ("rate hike bets VANISH", "hike jitters EASE") — the
+# keyword fired but the context reverses it, so we return Mixed instead of a false
+# bearish call. Dovish ("rate cut") and safe-haven themes are never voided.
+_NEGATABLE_HAWKISH: frozenset[str] = frozenset({"rate hike", "hot inflation"})
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Normalisation + keyword matching primitives
@@ -142,6 +153,15 @@ def _strip_exclusions(text: str) -> str:
         for phrase in phrases:
             text = re.sub(rf"\b{re.escape(phrase)}\b", " ", text)
     return text
+
+
+def _contains_any(text: str, tokens) -> bool:
+    """True if any token appears in ``text`` on a WORD BOUNDARY (``text`` pre-lowercased).
+
+    Used by the breaking-news noise gates (US-relevance, commentary, direction
+    negation). Word boundaries stop substring false positives just like _find_keywords.
+    """
+    return any(re.search(rf"\b{re.escape(t)}\b", text) for t in tokens)
 
 
 def _find_keywords(text: str, keywords: list[str]) -> list[str]:
@@ -240,6 +260,21 @@ def score_headline(text: str, source_weight: float) -> dict:
     base = _TIER_BASE_SCORE[tier]
     if tier == 1 and _distinct_tier1_events(matched) >= 2:
         base = 5  # two INDEPENDENT Tier-1 catalysts (synonyms collapse) → max severity
+
+    # ── NOISE-REDUCTION gates (keep genuine US-macro / geopolitical EVENTS) ──
+    low = _strip_exclusions((text or "").lower())
+    if tier == 1:
+        # US-relevance gate: when EVERY Tier-1 hit is ambiguous-geo macro AND no US
+        # token is present, this is foreign macro (ECB / French CPI / Polish zloty) →
+        # demote below the alert threshold.
+        if matched and all(kw in NEWS_GEO_SENSITIVE_TIER1 for kw in matched) \
+                and not _contains_any(low, NEWS_US_TOKENS):
+            base = min(base, ALERT_SCORE_MIN - 1)
+        # Commentary/anticipation ("rate hike BETS", "set for", "despite … war") is
+        # market opinion, not the event itself → demote below the alert threshold.
+        if _contains_any(low, NEWS_COMMENTARY_QUALIFIERS):
+            base = min(base, ALERT_SCORE_MIN - 1)
+
     if source_weight < SOURCE_CREDIBILITY_DOCK:
         base = max(1, base - 1)
     score = max(1, min(5, base))
@@ -262,6 +297,11 @@ def infer_news_direction(text: str) -> dict:
     cleaned = _strip_exclusions((text or "").lower())
     for label, keywords, (btc, xau, dxy) in _NEWS_THEMES:
         if any(re.search(rf"\b{re.escape(kw)}\b", cleaned) for kw in keywords):
+            # A HAWKISH theme negated by dovish context ("rate hike bets VANISH",
+            # "hike jitters EASE") is not actually hawkish → void to Mixed rather than
+            # emit a false bearish call. Dovish / safe-haven themes are unaffected.
+            if label in _NEGATABLE_HAWKISH and _contains_any(cleaned, NEWS_DIRECTION_NEGATORS):
+                return {"btc": _MIXED, "xau": _MIXED, "dxy": _MIXED, "theme": label}
             return {"btc": btc, "xau": xau, "dxy": dxy, "theme": label}
     return {"btc": _MIXED, "xau": _MIXED, "dxy": _MIXED, "theme": "general"}
 

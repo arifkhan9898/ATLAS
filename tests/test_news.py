@@ -216,6 +216,33 @@ def test_dispatch_returns_true_iff_a_channel_delivers(monkeypatch):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# Directional-edge gate — an all-Mixed (generic) headline does NOT dispatch (§9)
+# ═════════════════════════════════════════════════════════════════════════════
+def test_all_mixed_direction_not_dispatched(monkeypatch):
+    # A score-4 US-macro headline with NO directional lean (all Mixed) must not fire —
+    # §9 forbids generic alerts. "US CPI data released today" is Tier-1/US (score 4) but
+    # carries no hot/cool theme → direction is all-Mixed → suppressed.
+    calls = install_dispatch_spy(monkeypatch)
+    install_feeds(monkeypatch, {"Reuters": [entry("US CPI data released today")]})
+
+    dispatched = asyncio.run(news.poll_once(first_pass=False))
+
+    assert calls == []           # no directional edge → not dispatched
+    assert dispatched == []
+    assert len(news._recent_store) == 1   # still SEEN (seeded), just not alerted
+
+
+def test_directional_headline_still_dispatches(monkeypatch):
+    # A genuine directional US event still fires.
+    calls = install_dispatch_spy(monkeypatch)
+    install_feeds(monkeypatch, {"Reuters": [entry("US CPI surges, hotter than forecast")]})
+
+    asyncio.run(news.poll_once(first_pass=False))
+
+    assert len(calls) == 1       # hot inflation → BTC bearish / XAU bullish → dispatched
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # get_recent_alerts — dispatched only, within window, newest first
 # ═════════════════════════════════════════════════════════════════════════════
 def test_get_recent_alerts_filters_and_orders():
