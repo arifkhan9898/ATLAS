@@ -55,6 +55,7 @@ from src.engine.scorer import (
     normalize_headline,
     score_headline,
 )
+from src.outputs.alert_log import record_alert
 from src.outputs.discord import send_discord_alert
 from src.outputs.telegram import html_escape, send_telegram_message
 
@@ -292,7 +293,20 @@ async def dispatch_breaking_alert(item: dict) -> bool:
         send_discord_alert(item),
         return_exceptions=True,
     )
-    delivered = any(r is True for r in results)
+    tg_ok, dc_ok = results[0] is True, results[1] is True
+    delivered = tg_ok or dc_ok
+    # Persistent record (additive, never blocks the alert — record_alert can't raise).
+    d = item.get("direction", {})
+    record_alert({
+        "type": "BREAKING",
+        "delivered": delivered,
+        "channels": {"telegram": tg_ok, "discord": dc_ok},
+        "score": item.get("score"),
+        "headline": item.get("headline", ""),
+        "source": item.get("source", ""),
+        "theme": d.get("theme"),
+        "btc": d.get("btc"), "xau": d.get("xau"), "dxy": d.get("dxy"),
+    })
     logger.warning(
         "news: BREAKING %s [%d/5] %s",
         "dispatched" if delivered else "SEND FAILED (both channels down)",

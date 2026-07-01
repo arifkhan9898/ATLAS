@@ -265,6 +265,13 @@ NEWS_DIRECTION_NEGATORS: tuple[str, ...] = (
     "slows", "offset", "priced in", "unchanged", "no change", "hold", "holds",
 )
 
+# ── Alert log store (persistent JSONL history of generated/sent alerts) ──────
+# Every SENT alert (breaking Type C / morning brief Type A / pre-event Type B) is
+# appended here so there is a durable record beyond the TTL-bounded in-memory news
+# store. Additive + fully failure-isolated (see src/outputs/alert_log.py). Under
+# data/ (gitignored).
+ALERT_LOG_PATH = str(_PROJECT_ROOT / "data" / "alerts_log.jsonl")
+
 # Stopwords dropped during normalisation before dedup token-similarity. Kept SMALL
 # by design — they only shape dedup, never keyword tiering (which runs on raw text).
 NEWS_STOPWORDS: frozenset[str] = frozenset({

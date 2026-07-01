@@ -197,6 +197,7 @@ def test_dispatch_returns_true_iff_a_channel_delivers(monkeypatch):
         "direction": {"btc": "bearish", "xau": "bullish", "dxy": "bullish", "theme": "hot inflation"},
         "published_dhaka": FIXED_NOW, "seen_at": FIXED_NOW,
     }
+    monkeypatch.setattr(news, "record_alert", lambda *a, **k: None)  # don't touch the real log
 
     async def ok(*a, **k):
         return True
