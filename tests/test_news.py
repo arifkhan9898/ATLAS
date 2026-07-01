@@ -62,12 +62,18 @@ def install_feeds(monkeypatch, mapping):
     monkeypatch.setattr(news, "fetch_feed", fake_fetch)
 
 
-def install_dispatch_spy(monkeypatch):
-    """Replace dispatch_breaking_alert with a counter (never hits Telegram/Discord)."""
+def install_dispatch_spy(monkeypatch, delivered=True):
+    """Replace dispatch_breaking_alert with a counter (never hits Telegram/Discord).
+
+    ``delivered`` is the bool the real dispatch returns (any channel succeeded); the
+    caller records item["dispatched"] from it, so pass delivered=False to simulate a
+    total send failure (both channels down).
+    """
     calls: list[dict] = []
 
     async def fake_dispatch(item):
         calls.append(item)
+        return delivered
 
     monkeypatch.setattr(news, "dispatch_breaking_alert", fake_dispatch)
     return calls
@@ -166,6 +172,47 @@ def test_below_gate_score3_does_not_dispatch(monkeypatch):
     assert dispatched == []
     assert len(news._recent_store) == 1
     assert news._recent_store[0]["score"] == 3      # tier 2 → below ALERT_SCORE_MIN (4)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# DELIVERY HONESTY — a total send failure is NOT marked dispatched (news.py:265)
+# ═════════════════════════════════════════════════════════════════════════════
+def test_failed_delivery_not_marked_dispatched(monkeypatch):
+    # Both channels down → the item is SEEN but not "dispatched", so the dashboard
+    # ACTIVE ALERTS feed won't falsely show it as a delivered alert.
+    calls = install_dispatch_spy(monkeypatch, delivered=False)
+    install_feeds(monkeypatch, {"Reuters": [entry(FIVE_A)]})
+
+    asyncio.run(news.poll_once(first_pass=False))
+
+    assert len(calls) == 1                                  # a send WAS attempted
+    assert news._recent_store[0]["dispatched"] is False     # but not recorded delivered
+    assert news.get_recent_alerts(FIXED_NOW, within_minutes=180) == []  # hidden from feed
+
+
+def test_dispatch_returns_true_iff_a_channel_delivers(monkeypatch):
+    item = {
+        "headline": "Hot CPI: inflation surges past forecast",
+        "source": "Reuters", "score": 5, "tier": 1,
+        "direction": {"btc": "bearish", "xau": "bullish", "dxy": "bullish", "theme": "hot inflation"},
+        "published_dhaka": FIXED_NOW, "seen_at": FIXED_NOW,
+    }
+
+    async def ok(*a, **k):
+        return True
+
+    async def fail(*a, **k):
+        return False
+
+    monkeypatch.setattr(news, "send_telegram_message", ok)
+    monkeypatch.setattr(news, "send_discord_alert", ok)
+    assert asyncio.run(news.dispatch_breaking_alert(item)) is True     # both delivered
+
+    monkeypatch.setattr(news, "send_discord_alert", fail)
+    assert asyncio.run(news.dispatch_breaking_alert(item)) is True     # one delivered
+
+    monkeypatch.setattr(news, "send_telegram_message", fail)
+    assert asyncio.run(news.dispatch_breaking_alert(item)) is False    # both down
 
 
 # ═════════════════════════════════════════════════════════════════════════════

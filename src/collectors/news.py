@@ -261,8 +261,9 @@ async def poll_once(first_pass: bool) -> list[dict]:
         if first_pass:
             continue  # SILENT SEED — poll one alerts on nothing
         if scored["score"] >= ALERT_SCORE_MIN:
-            await dispatch_breaking_alert(item)
-            item["dispatched"] = True
+            # Record dispatched from the ACTUAL delivery result — a total send failure
+            # (both channels down) must NOT show on the dashboard as a delivered alert.
+            item["dispatched"] = await dispatch_breaking_alert(item)
             dispatched.append(item)
 
     return dispatched
@@ -271,22 +272,29 @@ async def poll_once(first_pass: bool) -> list[dict]:
 # ═════════════════════════════════════════════════════════════════════════════
 # Dispatch (both channels, each already failure-isolated)
 # ═════════════════════════════════════════════════════════════════════════════
-async def dispatch_breaking_alert(item: dict) -> None:
+async def dispatch_breaking_alert(item: dict) -> bool:
     """Send the §9 Type C alert to Telegram AND Discord concurrently.
 
     Both senders never raise and are gathered with return_exceptions=True, so one
-    channel being down can't stop the other or the monitor. A WARNING is logged
-    when an alert fires (CLAUDE.md §11 — WARNING for alerts).
+    channel being down can't stop the other or the monitor. Returns True if AT LEAST
+    ONE channel actually delivered — the caller records item["dispatched"] from this,
+    so a total send failure (both channels down) is NOT surfaced on the dashboard as a
+    delivered alert (it would otherwise read as delivered though nothing was received).
+    A WARNING is logged either way (CLAUDE.md §11 — WARNING for alerts).
     """
     text = format_breaking_telegram(item)
-    await asyncio.gather(
+    results = await asyncio.gather(
         send_telegram_message(text, label="breaking alert"),
         send_discord_alert(item),
         return_exceptions=True,
     )
+    delivered = any(r is True for r in results)
     logger.warning(
-        "news: BREAKING dispatched [%d/5] %s", item["score"], item["headline"][:80]
+        "news: BREAKING %s [%d/5] %s",
+        "dispatched" if delivered else "SEND FAILED (both channels down)",
+        item["score"], item["headline"][:80],
     )
+    return delivered
 
 
 def _is_divergence(direction: dict) -> bool:
