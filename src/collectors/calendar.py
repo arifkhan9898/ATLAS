@@ -331,13 +331,33 @@ def merge_calendars(
         week, so there are no stale past entries.
       • De-dup by event_id (a feed can emit a release twice — a revision row beside
         the original), then return the union sorted ascending by datetime.
+
+    C3 EXCEPTION — Tier-1 coverage safety net. The sanity gate that activates "live"
+    counts TOTAL rows, not Tier-1 coverage, so a feed returning only minor USD rows
+    (PMI, jobless claims, confidence) would silently drop the week's hardcoded
+    FOMC/CPI and with it the standdown. So a current-week hardcoded **Tier-1** is
+    RETAINED on any day the live set contributes no Tier-1 (a union of Tier-1s that
+    only ever adds caution). Non-Tier-1 current-week hardcoded rows are still dropped.
     """
-    _week_start, week_end = current_week_range(now)
+    week_start, week_end = current_week_range(now)
 
     future_hardcoded = [
         e for e in hardcoded_events if _parse(e["datetime_dhaka"]) > week_end
     ]
-    merged = list(live_events) + future_hardcoded
+    # C3: which calendar days does the live feed already cover with a Tier-1?
+    live_tier1_days = {
+        _parse(e["datetime_dhaka"]).date()
+        for e in live_events
+        if e.get("tier") == 1
+    }
+    retained_tier1 = [
+        e
+        for e in hardcoded_events
+        if e.get("tier") == 1
+        and week_start <= _parse(e["datetime_dhaka"]) <= week_end
+        and _parse(e["datetime_dhaka"]).date() not in live_tier1_days
+    ]
+    merged = list(live_events) + future_hardcoded + retained_tier1
     # De-dup by event_id — a feed can emit the same release twice (revision + original),
     # and a live row can collide with a future-hardcoded one. Keep the LAST occurrence
     # (a later/revised row wins). Events without an event_id fall back to name@time so
@@ -517,6 +537,22 @@ def get_recent_released_events(
         and window_start <= _parse(e["datetime_dhaka"]) <= now
     ]
     return sorted(released, key=lambda e: _parse(e["datetime_dhaka"]))
+
+
+def calendar_horizon_exhausted(now: datetime | None = None) -> bool:
+    """True when the cache holds NO event strictly after ``now`` (SYNC — audit C2).
+
+    The whole schedule is in the past, so we can no longer confirm whether a Tier-1
+    is imminent — an UNKNOWN-risk state that must never be treated as "genuinely
+    quiet". Distinct from a quiet week (which still has future events). The hardcoded
+    fallback ends 2026-12-23, so a run past that date with the live feed also down
+    lands here; the orchestrator uses this to block a falsely-optimistic AGGRESSIVE
+    and /api/health surfaces it. Empty cache → exhausted (nothing to confirm).
+    """
+    if now is None:
+        now = _now_dhaka()
+    now = _ensure_aware_dhaka(now)
+    return not any(_parse(e["datetime_dhaka"]) > now for e in _calendar_cache)
 
 
 def schedule_calendar_refresh(scheduler=None):

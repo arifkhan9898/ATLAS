@@ -76,6 +76,95 @@ _DOT = "·"     # middle dot, e.g. Bullish · above VWAP
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# Telegram credential validation — regression guard for the invalid-chat-id bug
+# ═════════════════════════════════════════════════════════════════════════════
+# CLAUDE.md DOMAIN INVARIANT #8: a Telegram chat id is a SHORT signed integer — a
+# user/group id (~7–10 digits) or a supergroup/channel id like -100xxxxxxxxxx
+# (~13–14 digits). Anything else — an alphanumeric bot token, a URL, the live 75-
+# char blob in .env — is NOT a chat id, so every send silently no-ops and the 06:00
+# brief never lands. It is INVISIBLE because send_telegram_message never raises
+# (§11). These helpers make the misconfig LOUD instead of silently swallowing every
+# alert, without coupling the (pure) validation to any I/O.
+TELEGRAM_CHAT_ID_MAX_DIGITS = 20  # generous ceiling; real chat ids are <= ~14 digits
+
+
+def is_valid_telegram_chat_id(chat_id) -> bool:
+    """True iff ``chat_id`` has a Telegram chat-id shape: optional '-' then 1..MAX digits.
+
+    Accepts int or str. Rejects None, empty/whitespace, non-numeric values (bot
+    tokens, URLs), and absurdly long strings (the live bug: a 75-char value). Pure —
+    no I/O, never raises.
+    """
+    if chat_id is None:
+        return False
+    s = str(chat_id).strip()
+    if not s:
+        return False
+    body = s[1:] if s.startswith("-") else s
+    return body.isdigit() and 1 <= len(body) <= TELEGRAM_CHAT_ID_MAX_DIGITS
+
+
+def validate_telegram_config(*, token=..., chat_id=...) -> tuple[bool, str]:
+    """Inspect the Telegram creds' SHAPE; return ``(ok, human-readable reason)``.
+
+    Reads token / chat_id from settings.get_secret when the arg is left as the
+    sentinel ``...`` (so it reflects the live .env); pass explicit values to test in
+    isolation. Never raises — pure inspection for a loud startup log / health panel.
+    """
+    if token is ...:
+        token = get_secret("TELEGRAM_BOT_TOKEN")
+    if chat_id is ...:
+        chat_id = get_secret("TELEGRAM_CHAT_ID")
+    if not token:
+        return False, "TELEGRAM_BOT_TOKEN is missing"
+    if not chat_id:
+        return False, "TELEGRAM_CHAT_ID is missing"
+    if not is_valid_telegram_chat_id(chat_id):
+        n = len(str(chat_id).strip())
+        return False, (
+            f"TELEGRAM_CHAT_ID is not a valid chat id (got {n} chars; a chat id is a "
+            f"short signed integer of <= {TELEGRAM_CHAT_ID_MAX_DIGITS} digits). Every "
+            "Telegram alert will silently no-op until this is corrected."
+        )
+    return True, "Telegram credentials look valid"
+
+
+def assert_valid_telegram_chat_id(chat_id) -> None:
+    """Fail FAST + LOUD: raise ``ValueError`` if ``chat_id`` is not a valid chat-id shape.
+
+    The strict primitive behind the regression test and available to any caller that
+    wants a hard failure rather than the graceful no-op default.
+    """
+    if not is_valid_telegram_chat_id(chat_id):
+        got = len(str(chat_id).strip()) if chat_id is not None else 0
+        raise ValueError(
+            "Invalid TELEGRAM_CHAT_ID: expected a short signed integer "
+            f"(<= {TELEGRAM_CHAT_ID_MAX_DIGITS} digits), got {got} chars. The bot "
+            "cannot deliver — the 06:00 brief and every alert would silently no-op."
+        )
+
+
+def check_telegram_config_loud() -> bool:
+    """Log Telegram-cred health at startup; return True iff creds can deliver.
+
+    Non-fatal BY DESIGN (CLAUDE.md §2 / §11: a misconfigured OUTPUT channel must not
+    take down the price + dashboard service). But it is UNMISSABLE — a multi-line
+    ERROR banner — so the invisible silent-no-op bug (invariant #8) can never hide
+    again. Callers wanting a hard stop use ``assert_valid_telegram_chat_id``.
+    """
+    ok, reason = validate_telegram_config()
+    if ok:
+        logger.info("Telegram config OK — %s", reason)
+        return True
+    bar = "!" * 68
+    logger.error(
+        "\n%s\n!! TELEGRAM MISCONFIGURED — ALERTS WILL SILENTLY NO-OP\n!! %s\n%s",
+        bar, reason, bar,
+    )
+    return False
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # LAYER A — pure formatting + derivation
 # ═════════════════════════════════════════════════════════════════════════════
 def html_escape(text: str) -> str:

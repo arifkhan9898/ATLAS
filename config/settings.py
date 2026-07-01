@@ -309,6 +309,13 @@ STATE_REBUILD_SECONDS = 30          # rebuild loop cadence — the single-writer
                                     # COUPLING (T10): the dashboard's STALE_THRESHOLD_S
                                     # (dashboard/src/config.js) is derived as ~2× this +
                                     # margin — re-derive it there if you change this.
+SERVED_STATE_MAX_AGE_SECONDS = STATE_REBUILD_SECONDS * 3   # 90s. Audit C1: a wedged
+                                    # rebuild loop keeps serving the last-good state
+                                    # forever. Older than this (≈3 missed heartbeats) →
+                                    # GET /api/state returns 503 + `stale_state:true` and
+                                    # /api/health reads `degraded`, so stale state is
+                                    # never presented as live. 3× (not 2×) gives margin
+                                    # over a single slow cycle so it doesn't flap.
 STARTUP_READY_TIMEOUT = 20          # max seconds to wait for the price collector to seed
                                     # + go live before building the first state anyway
 NEWS_FEED_WINDOW_MINUTES = 180      # how far back dispatched breaking alerts surface on

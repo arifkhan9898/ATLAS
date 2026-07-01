@@ -50,12 +50,14 @@ from config.settings import (
     DHAKA_TZ,
     NEWS_FEED_WINDOW_MINUTES,
     NEWS_POLL_SECONDS,
+    SERVED_STATE_MAX_AGE_SECONDS,
     STARTUP_READY_TIMEOUT,
     STATE_REBUILD_SECONDS,
     SURPRISE_RECENT_WINDOW_MINUTES,
     XAU_SYMBOL,
 )
 from src.collectors.calendar import (
+    calendar_horizon_exhausted,
     get_calendar_source,
     get_events_for_day,
     get_recent_released_events,
@@ -71,7 +73,11 @@ from src.collectors.prices import PriceCollector
 from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
 from src.engine.surprise import compute_event_surprise
-from src.outputs.telegram import check_and_send_pre_event, schedule_morning_brief
+from src.outputs.telegram import (
+    check_and_send_pre_event,
+    check_telegram_config_loud,
+    schedule_morning_brief,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +184,22 @@ class ConnectionManager:
             self.disconnect(websocket)
 
 
+def served_state_age_seconds(
+    last_set_at: datetime | None, now: datetime
+) -> int | None:
+    """Seconds since the last successful rebuild landed, or None if none ever has.
+
+    Pure age of the held AtlasState (audit C1): the single freshness signal that
+    distinguishes a live heartbeat from a wedged rebuild loop still serving the
+    last-good state. Both args are coerced Dhaka-aware so naive inputs don't raise.
+    """
+    if last_set_at is None:
+        return None
+    return int(
+        (_ensure_aware_dhaka(now) - _ensure_aware_dhaka(last_set_at)).total_seconds()
+    )
+
+
 def assemble_health(
     btc_snap: dict,
     xau_snap: dict,
@@ -188,18 +210,27 @@ def assemble_health(
     now: datetime,
     *,
     dashboard_clients: int = 0,
+    state_max_age_seconds: int | None = None,
+    calendar_exhausted: bool = False,
 ) -> dict:
     """Pure operational-truth snapshot consumed by GET /api/health (CLAUDE.md §11).
 
     "degraded" when ANY of these is true (else "ok"):
       • a price snapshot is stale (frozen data must never read as healthy),
       • the calendar is on the hardcoded fallback (live feed down/thin),
-      • any news feed is "down".
+      • any news feed is "down",
+      • the SERVED state is older than ``state_max_age_seconds`` — audit C1: a wedged
+        rebuild loop keeps serving the last-good state while prices stay live, so
+        without this term health would falsely read "ok" over a frozen stance,
+      • the calendar horizon is exhausted — audit C2: no forward events remain, so a
+        LOW news-risk would be a falsely-"quiet" reading of unknown risk.
 
     All timing math (uptime, seconds-since) is derived from the passed-in datetimes,
     so the function is fully testable with synthetic inputs — no clock, no network.
     ``dashboard_clients`` is filled by the caller (the route passes
     manager.client_count); it defaults to 0 so unit tests need not supply it.
+    ``state_max_age_seconds`` defaults to None (term OFF) so existing unit callers are
+    unchanged — only the /api/health route wires in the real threshold.
     """
     now = _ensure_aware_dhaka(now)
 
@@ -207,7 +238,6 @@ def assemble_health(
     xau_stale = bool(xau_snap.get("is_stale", True))
     calendar_fallback = calendar_source == "fallback"
     any_feed_down = any(status == "down" for status in news_feed_status.values())
-    degraded = btc_stale or xau_stale or calendar_fallback or any_feed_down
 
     uptime_seconds = (
         int((now - _ensure_aware_dhaka(started_at)).total_seconds())
@@ -215,24 +245,40 @@ def assemble_health(
         else 0
     )
 
+    seconds_since_state_update = served_state_age_seconds(last_state_at, now)
     if last_state_at is not None:
-        last_state_at = _ensure_aware_dhaka(last_state_at)
-        last_state_update = last_state_at.isoformat()
-        seconds_since_state_update = int((now - last_state_at).total_seconds())
+        last_state_update = _ensure_aware_dhaka(last_state_at).isoformat()
     else:
         last_state_update = None
-        seconds_since_state_update = None
+
+    if state_max_age_seconds is None:
+        state_stale = False
+    elif seconds_since_state_update is None:
+        state_stale = True   # never-built state is not fresh
+    else:
+        state_stale = seconds_since_state_update > state_max_age_seconds
+
+    degraded = (
+        btc_stale
+        or xau_stale
+        or calendar_fallback
+        or any_feed_down
+        or state_stale
+        or calendar_exhausted
+    )
 
     return {
         "status": "degraded" if degraded else "ok",
         "uptime_seconds": uptime_seconds,
         "last_state_update": last_state_update,
         "seconds_since_state_update": seconds_since_state_update,
+        "state_stale": state_stale,
         "prices": {
             "btc": {"price": btc_snap.get("price"), "is_stale": btc_stale},
             "xau": {"price": xau_snap.get("price"), "is_stale": xau_stale},
         },
         "calendar_source": calendar_source,
+        "calendar_exhausted": calendar_exhausted,
         "news_feeds": dict(news_feed_status),
         "dashboard_clients": dashboard_clients,
         "now": now.isoformat(),
@@ -310,6 +356,32 @@ def merge_event_reactions(alerts: list[dict], reactions: list[dict]) -> list[dic
         seen_msgs.add(alert["msg"])
         merged.append(alert)
     return merged
+
+
+def clamp_stance_for_calendar_gap(state: dict, calendar_exhausted: bool) -> dict:
+    """Never present a falsely-optimistic stance when the calendar horizon is gone.
+
+    Audit C2: once the calendar cache holds no forward events, ``get_next_tier1_event``
+    returns ``(None, None)`` → ``news_risk_level`` LOW → a GREEN strong-bias window can
+    reach AGGRESSIVE — sizing up into a week that may contain an unlisted Tier-1. But
+    an exhausted horizon is UNKNOWN risk, not "quiet". So when ``calendar_exhausted``:
+      • raise the ``news_risk_level`` LOW floor to MEDIUM (never read as quiet), and
+      • downgrade an AGGRESSIVE stance to CAUTIOUS with an honest reason.
+    A stricter stance (CAUTIOUS/STANDDOWN) and an already-elevated news risk are left
+    alone. Mutates + returns ``state`` — the orchestrator's fresh, not-yet-shared
+    build — so brain.py stays pure (mirrors merge_breaking_alerts, CLAUDE.md §11).
+    """
+    if not calendar_exhausted:
+        return state
+    if state.get("news_risk_level") == "LOW":
+        state["news_risk_level"] = "MEDIUM"
+    if state.get("stance") == "AGGRESSIVE":
+        state["stance"] = "CAUTIOUS"
+        state["stance_reason"] = (
+            "Calendar horizon exhausted — no forward events to confirm the window is "
+            "clear of Tier-1 news; downgraded from AGGRESSIVE, trade cautiously"
+        )
+    return state
 
 
 def build_today_events(
@@ -413,6 +485,13 @@ def _build_current_state(app: FastAPI) -> dict:
     btc_snap = collector.snapshot(BTC_SYMBOL)
     xau_snap = collector.snapshot(XAU_SYMBOL)
     state = build_atlas_state(now, btc_snap, xau_snap, dxy=None, us10y=None)
+
+    # ── C2: calendar-horizon guard. If the cache has no forward events, the stance
+    #        derived a LOW news risk that is really UNKNOWN risk — never let that read
+    #        as AGGRESSIVE/quiet. Clamp AFTER the (pure) brain, mirroring the merge
+    #        seam so brain.py stays untouched. ──
+    state = clamp_stance_for_calendar_gap(state, calendar_horizon_exhausted(now))
+
     breaking = get_recent_alerts(now, NEWS_FEED_WINDOW_MINUTES)
     state["active_alerts"] = merge_breaking_alerts(state["active_alerts"], breaking)
 
@@ -580,6 +659,13 @@ async def lifespan(app: FastAPI):
     #        tears everything down — the yield's finally alone only covers post-yield,
     #        so without this a throw in steps 6–8 would leak the price WS task.
     try:
+        # ── 0. Telegram-cred sanity: LOUD startup check for the invalid-chat-id bug
+        #       (CLAUDE.md invariant #8). Non-fatal — a misconfigured OUTPUT channel
+        #       must not take down the price/dashboard service (§2/§11) — but the
+        #       ERROR banner makes the otherwise-invisible silent-no-op impossible to
+        #       miss. Result cached on app.state for the /api/health panel. ──
+        app.state.telegram_ok = check_telegram_config_loud()
+
         # ── 1–2. Collector: the ONLY writer of its AssetState; start streaming. ──
         app.state.collector = PriceCollector()
         collector_task = asyncio.create_task(app.state.collector.run(), name="atlas_prices")
@@ -682,10 +768,25 @@ def create_app() -> FastAPI:
 
     @app.get("/api/state")
     async def get_state(request: Request):
-        """The full §5 AtlasState as JSON. 503 only if somehow not warmed up yet."""
-        state = request.app.state.holder.get()
+        """The full §5 AtlasState as JSON.
+
+        503 if not warmed up yet (never built), OR — audit C1 — if the held state is
+        stale: a wedged rebuild loop keeps the last-good dict indefinitely, so gating
+        only on ``state is None`` would serve an old stance as current. When the state
+        is older than SERVED_STATE_MAX_AGE_SECONDS we return 503 with the last-known
+        content still attached but flagged ``stale_state:true`` — a consumer keying on
+        the HTTP status stands down; one wanting a "last known" view still has it.
+        """
+        holder = request.app.state.holder
+        state = holder.get()
         if state is None:
             return JSONResponse(status_code=503, content={"status": "warming_up"})
+        age = served_state_age_seconds(holder.last_set_at, _now_dhaka())
+        if age is not None and age > SERVED_STATE_MAX_AGE_SECONDS:
+            return JSONResponse(
+                status_code=503,
+                content={**state, "stale_state": True, "seconds_since_state_update": age},
+            )
         return JSONResponse(content=state)
 
     @app.get("/api/health")
@@ -716,6 +817,8 @@ def create_app() -> FastAPI:
             started_at=getattr(app_state, "started_at", None),
             now=_now_dhaka(),
             dashboard_clients=app_state.manager.client_count,
+            state_max_age_seconds=SERVED_STATE_MAX_AGE_SECONDS,   # C1: flag a wedged loop
+            calendar_exhausted=calendar_horizon_exhausted(_now_dhaka()),  # C2
         )
         return JSONResponse(content=health)
 

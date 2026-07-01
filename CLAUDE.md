@@ -42,6 +42,127 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
 
 ---
 
+## DOMAIN INVARIANTS — NEVER VIOLATE
+
+> These are the load-bearing truths of ATLAS. Every one below was verified against
+> the codebase on **2026-07-01** (test baseline **438 passing**, see item 7). A
+> `✅ CONFIRMED` invariant is currently true and must stay true. A `⚠️ DRIFTED` /
+> `⚠️ PARTIAL` invariant is where the stated rule and the code have diverged — treat
+> those as open findings, not settled fact. Re-verify (with fresh `file:line` cites)
+> whenever you touch the cited code.
+
+1. **Assets — BTCUSDT (direct) + XAUUSD via PAXGUSDT proxy.** ✅ CONFIRMED.
+   `BTC_SYMBOL = "BTCUSDT"`, `XAU_SYMBOL = "PAXGUSDT"` at
+   [config/settings.py:30-32](config/settings.py#L30-L32). No MT5 path anywhere.
+   All "XAU"/"gold" state resolves to PAXG (collector docstring
+   [src/collectors/prices.py:6-7](src/collectors/prices.py#L6-L7)).
+
+2. **Output — ONE stance per cycle: AGGRESSIVE / CAUTIOUS / STANDDOWN.** ✅ CONFIRMED
+   as the single overall verdict. Produced by `decide_stance`
+   ([src/engine/brain.py:293-386](src/engine/brain.py#L293-L386)) and written to the
+   sole `stance` field of AtlasState
+   ([src/engine/brain.py:613-615](src/engine/brain.py#L613-L615)).
+   **No competing overall verdict is published.** The other directional fields are
+   *complementary, not conflicting*: `btc_bias` / `xau_bias` are per-asset directional
+   leans (a *what-direction*, not a *should-I-trade* verdict), and `event_reaction`
+   (T4, appended in the api rebuild loop) is a graded advisory alert — neither is a
+   second stance. Everything derives from one `build_atlas_state` dict, so nothing can
+   contradict `stance` by construction. **Invariant to hold: never expose a second
+   trade/no-trade verdict outside `stance`.**
+
+3. **Inputs synthesized into the stance** — economic calendar, session clock, Binance
+   WS prices, RSS breaking news. ✅ CONFIRMED present, with two clarifications:
+   - Calendar = hardcoded baseline (`config/events_2026.py`) **+** live *faireconomy
+     weekly JSON feed* (Forex Factory data) at
+     [config/settings.py:177](config/settings.py#L177). ⚠️ It is a **JSON feed, not a
+     scrape** — do not describe it as scraping.
+   - RSS monitor = **10 feeds, not 2.** CoinDesk + ForexLive are only two of them;
+     the full set (CNBC, CNBC-Econ, MarketWatch, Reuters, Investing, Fed, ForexLive,
+     FXStreet, CoinDesk, Cointelegraph) is at
+     [config/settings.py:189-220](config/settings.py#L189-L220). ⚠️ DRIFTED wording:
+     any spec that names only "CoinDesk, ForexLive" understates live coverage.
+   - Session clock: [src/engine/session.py](src/engine/session.py). Binance WS
+     collector: [src/collectors/prices.py](src/collectors/prices.py). All four feed
+     `build_atlas_state` ([src/engine/brain.py:502](src/engine/brain.py#L502)).
+
+4. **Delivery — Telegram morning brief at 06:00 Dhaka daily + dashboard with HONEST
+   connection states.** ✅ CONFIRMED.
+   - `schedule_morning_brief` uses an APScheduler `CronTrigger(hour=6, minute=0,
+     timezone="Asia/Dhaka")`
+     ([src/outputs/telegram.py:546-566](src/outputs/telegram.py#L546-L566);
+     constants `MORNING_BRIEF_HOUR=6` / `MINUTE=0` at
+     [config/settings.py:120-121](config/settings.py#L120-L121)).
+   - Honest connection states: the dashboard hook flips `isStale` when
+     `secondsSinceUpdate > STALE_THRESHOLD_S` **even on a silently-dead-but-open
+     socket** (independent 1s ticker), and surfaces per-asset `is_stale`
+     ([dashboard/src/hooks/useAtlasState.js:110-132](dashboard/src/hooks/useAtlasState.js#L110-L132)).
+     A frozen price is never rendered as current. **This is the single most important
+     UI invariant — see the audit-severity rule below.**
+
+5. **XAUUSD spread widens outside London — the clock/stance must not treat all hours as
+   equal liquidity.** ⚠️ PARTIAL / DRIFTED — flag for review.
+   - The session clock **does** penalize non-London hours, but *uniformly for both
+     assets*: Dead Zone/NY Close → RED, Asia/Pre-London → YELLOW, London windows →
+     GREEN ([config/settings.py:38-49](config/settings.py#L38-L49)). So off-London
+     hours are down-graded, which indirectly covers thin-gold periods.
+   - **BUT there is no XAU-specific spread/liquidity model tied to London hours.** The
+     only gold-specific tuning is *volatility*, not spread: `ATR_SPIKE_PERCENTILE_XAU`
+     ([config/settings.py:94](config/settings.py#L94), used in `_desk_volatility`
+     [src/engine/brain.py:125-142](src/engine/brain.py#L125-L142)) and the longer 48h
+     kline window `KLINE_SEED_LIMIT_BY_SYMBOL`
+     ([config/settings.py:134](config/settings.py#L134)). Neither models bid/ask spread
+     widening for PAXG outside London. **Open finding: the invariant as stated
+     ("accounts for XAU spread widening outside London") is only partially satisfied —
+     the time-of-day quality bands help, but no explicit gold-spread awareness exists.**
+
+6. **CVD / taker-flow sign convention — `is_buyer_maker=True` ⇒ SELLER aggressive ⇒
+   NEGATIVE delta.** ✅ CONFIRMED, canonical and un-inverted.
+   `compute_cvd_delta` returns `-quantity if is_buyer_maker else quantity`
+   ([src/collectors/prices.py:83-94](src/collectors/prices.py#L83-L94)). The live CVD is
+   kline-derived via `compute_kline_cvd` (`2*taker_buy_base - volume`, same sign
+   convention, gap-proof across reconnect)
+   ([src/collectors/prices.py:97-116](src/collectors/prices.py#L97-L116)). Never invert.
+
+7. **Test baseline.** ⚠️ DRIFTED from the "254" figure in the audit brief. The suite
+   now stands at **438 passing** (`python -m pytest -q` → `438 passed`, run
+   2026-07-01). Record any regression against **438**, not 254. (254 was the
+   Session-7 count; the log in §13 shows growth to 438.)
+
+8. **`TELEGRAM_CHAT_ID` deliverability — ✅ RESOLVED & GUARDED (was flagged OPEN).**
+   Re-measured 2026-07-01 (CRITICAL-tier fix pass): the earlier "75 characters" was a
+   **measurement artifact**. The raw `.env` line carries an inline `# comment`;
+   `python-dotenv` strips it, so the value the app actually POSTs
+   (`settings.get_secret("TELEGRAM_CHAT_ID")`) is a valid **10-digit** integer
+   (`is_valid_telegram_chat_id → True`). This matches the `atlas-alert-creds-live`
+   memory. The invisible silent-no-op is now impossible: pure validators
+   (`is_valid_telegram_chat_id` / `validate_telegram_config` /
+   `assert_valid_telegram_chat_id` / `check_telegram_config_loud`,
+   [src/outputs/telegram.py:78-170](src/outputs/telegram.py#L78-L170)) run as **step 0
+   of the api lifespan** ([src/outputs/api.py:587-592](src/outputs/api.py#L587-L592),
+   cached on `app.state.telegram_ok`) — a bad id screams a multi-line ERROR banner at
+   startup (loud but non-fatal per §2/§11), and `tests/test_telegram_chatid_regression.py`
+   (`test_live_env_chat_id_is_deliverable`) fails CI if `.env` ever regresses.
+   **Residual (LOW, deferred to a later tier — AD6-7):** `telegram_ok` is not yet
+   surfaced on `/api/health`. **One manual step remains:** a real send (`python -m
+   src.outputs.telegram`) to confirm the bot is `/start`-ed (shape-valid ≠ delivered).
+
+---
+
+## AUDIT PROTOCOL (every session in this audit)
+
+- **Plan before editing.** No code changes until a plan is stated and approved.
+- **Do NOT fix code until explicitly told.** Verification/audit sessions only *find and
+  report*; fixes are a separate, authorized step.
+- **Write findings to `AUDIT_REPORT.md`** with severity tags: `CRITICAL` / `HIGH` /
+  `MEDIUM` / `LOW`.
+- **ATLAS-SPECIFIC SEVERITY RULE:** any finding where the system could present
+  **stale, missing, or failed data as if it were live/current** is **CRITICAL** —
+  regardless of how minor it looks. That failure mode is invisible to the user and
+  directly corrupts downstream trading decisions. (This is why item 4's connection-
+  honesty and item 8's silent-no-op delivery bug are load-bearing.)
+
+---
+
 ## 3. Tech Stack
 
 | Layer | Technology |
@@ -334,6 +455,7 @@ At the end of each session, update the "Progress Log" below.
 | Bug-hunt sweep (16 findings) | ✅ done | Same `feat/cvd-session-anchor` branch. Multi-module adversarial bug hunt (9 parallel finders → per-finding red-team verification). **15 of 16 fixed**, each with tests: news Tier-1 keyword coverage for real breaking phrasings ("Fed cuts rates"/"ETF approved"/"hacked"/"attacks") + scoring↔direction vocab reconcile; gold `change_24h` fixed-24h (288-bar) offset (was a 48h change under PAXG's 576-bar deque); score-5 synonym dedup (`_TIER1_EVENT_GROUP`); calendar word-boundary tiering (no "war" in "warehouse"); calendar `merge_calendars` event_id dedup; brain `_num` None-field coalescing (no None-arithmetic crash); news dispatch-honesty (mark `dispatched` only when a channel actually delivered); surprise beat/miss label off the strong side + weak-jobs XAU §8 safe-haven (`_FAMILY_COLD_DIRS`) + relative-family zero-forecast guard; WS on-connect send race (send before `manager.connect`); lifespan startup-leak cleanup (`_shutdown_lifespan` wraps startup); dashboard rule boundary `<`→`<=`. XAU/PAXG CVD cell added to the dashboard macro strip. The 16th (#6 reconnect CVD undercount) had no clean fix under a running sum → resolved by Option C below. Suite grew to **400**, 0 failures; the two concurrency/lifecycle fixes red-team-verified SOUND. |
 | CVD kline-derived (Option C) | ✅ done | Same branch — **supersedes Option A's running-sum + reset.** #6 (CVD undercounts across a WS reconnect — aggTrades can't be REST-backfilled) is unsolvable while CVD is a per-trade running sum, so CVD is now **DERIVED from the klines' taker-buy volume** and gap-proof. New pure `compute_kline_cvd` sums `2·taker_buy_base − volume` per candle (Binance taker-buy = buyer-is-taker = the §2 `+` side; same sign as `compute_cvd_delta`, retained as the canonical reference). Parsers capture `taker_buy_base` (REST `row[9]` / WS `k["V"]`). `snapshot()` sums only candles since the current §7 window opened (new pure `session.current_window_open`; §7 boundaries align to 5m candle opens so none straddle; the boundary candle is included via `>=`); `CVD_SESSION_ANCHOR=False` → whole held window. **Removed** `AssetState.cvd`, `_maybe_roll_session_cvd`, `_session_key`, and the per-trade accumulation (`_on_trade` now only updates `last_price`). CVD is a **pure function of the re-seedable klines**, so a reconnect re-seed reconstructs it identically → **#6 eliminated as a class of bug**. brain.py untouched (still sign-only); `docs/SYSTEM_ANALYSIS.md` §2.1 synced. −3 Option-A tests, +8 Option-C tests (sign/sum, missing-field, session-anchored snapshot, gap-proof re-seed, anchor-off, `current_window_open`); **full suite 400 → 407**, 0 failures. Adversarial red-team: **SOUND** on all four (sign preserved, anchoring boundary-correct, gap-proof genuine, no dangling refs). |
 | Alert quality + coverage | ✅ done | Branch `feat/alert-quality-and-coverage`, from a review of the LIVE Discord stream (~15 alerts/day, mostly off-target). **Part 1 — noise-reduction gates** (scorer.py): US-relevance gate (ambiguous macro like foreign/ECB CPI demoted unless a US token is present), commentary gate ("bets / expectations / jitters / ahead of / set for / despite" → below threshold), directional-edge gate (news.py — no all-Mixed generic alerts, §9), hawkish-negation ("rate hike bets *vanish*" → Mixed, not a false bearish call), ADP demoted to Tier-2 (its "non-farm" title). Tests use the ACTUAL over-alerting headlines: **10 suppressed, 6 genuine events still alert**. **Part 2 — persistent alert log** (new `src/outputs/alert_log.py`): every SENT alert appended to `data/alerts_log.jsonl` (Dhaka-stamped) — additive + failure-isolated (`record_alert` NEVER raises, never blocks a send); wired into breaking dispatch; `read_alerts`/`alert_log_summary` readers. **Part 3 — full category coverage** (the live Discord log was ALL Type C): Morning Brief (Type A) now MIRRORS to Discord (plain-text via `_html_to_plain`); Pre-Event Warning (Type B) implemented (`should_send_pre_event`/`format_pre_event_warning`/`check_and_send_pre_event`, §8 divergence flagged, deduped by event_id) and wired into the api rebuild loop (dedup set on app.state, failure-isolated). **Live-verified**: Type A + Type B both delivered to Telegram AND Discord (`channels={telegram:True, discord:True}`); alert log recorded both (delivered 2 / failed 0). **Full suite 407 → 438**, 0 regressions. |
+| Audit fixes — CRITICAL tier | ✅ done | Authorized fix pass over [`AUDIT_REPORT.md`](AUDIT_REPORT.md), strict severity order, CRITICAL first. **Invariant #8 (TELEGRAM_CHAT_ID)** — re-measured RESOLVED (the "75 chars" was an inline-comment artifact; dotenv-parsed value is a valid 10-digit id) and now guarded by the step-0 lifespan validator + `test_telegram_chatid_regression.py`; invariant #8 above rewritten from "OPEN" → "RESOLVED & GUARDED". **C1 — stale-served-state** (the purest ATLAS stale-as-live seam): `SERVED_STATE_MAX_AGE_SECONDS = 3× rebuild` (90s); pure `served_state_age_seconds` + `assemble_health(state_max_age_seconds=…)` → a wedged rebuild loop makes `/api/state` return **503 + `stale_state:true`** and `/api/health` read **degraded** even while prices stay live (`tests/test_served_state_freshness.py`, 9). **C2 — calendar-horizon exhaustion**: pure `calendar_horizon_exhausted` + pure `clamp_stance_for_calendar_gap` (in `_build_current_state`, brain.py untouched) block a falsely-optimistic AGGRESSIVE and raise `news_risk` LOW→MEDIUM when no forward events remain; surfaced on `/api/health` (`tests/test_calendar_horizon.py`, 12). **C3 — coverage-blind merge**: `merge_calendars` now retains a current-week hardcoded Tier-1 on any day the live feed has no Tier-1, so a Tier-1-incomplete feed can't silently delete a standdown (`tests/test_calendar_merge_coverage.py`, 4). **Full suite 531 → 556 passed, 3 xfailed, 0 failures; coverage 82%** (settings 100%, brain 100%, telegram 95%). HIGH/MEDIUM/LOW tiers pending (gated for review). |
 
 ---
 
