@@ -209,15 +209,17 @@ def compute_cvd_delta(quantity, is_buyer_maker):
 - `is_buyer_maker=True` (buyer is passive maker → seller aggressive → selling pressure) → `-quantity`.
 - `is_buyer_maker=False` (buyer is the aggressor → buying pressure) → `+quantity`.
 
-The running CVD accumulates per-asset on every `aggTrade`. In [prices.py:412-418](../src/collectors/prices.py#L412-L418) the trade handler reads Binance field `"m"` as `is_buyer_maker` and does `state.cvd += compute_cvd_delta(quantity, is_buyer_maker)`. CVD is a monotonically running sum that is **never reset** during the process lifetime — it starts at `0.0` at collector construction ([prices.py:256](../src/collectors/prices.py#L256)) and only grows/shrinks with each trade. A REST re-seed on reconnect ([prices.py:344-352](../src/collectors/prices.py#L344-L352)) does **not** reset `cvd`, so CVD persists across reconnects but resets to 0 on a full process restart.
+The running CVD accumulates per-asset on every `aggTrade`. The trade handler reads Binance field `"m"` as `is_buyer_maker` and does `state.cvd += compute_cvd_delta(quantity, is_buyer_maker)`. CVD is **session-anchored** (Option A): `_maybe_roll_session_cvd` resets it to `0.0` at every Dhaka session-window boundary (the CLAUDE.md §7 windows, detected via `session.current_window_name`), so it measures net aggressive order flow *within the current window* rather than an unbounded sum since process start. Within a window it oscillates (rises on net buying, falls on net selling); a REST re-seed on reconnect does **not** reset it (the anchor is the session clock, not the seed). Gate with `CVD_SESSION_ANCHOR` (default `True`; `False` = legacy accumulate-forever).
 
 | Property | Value | Source |
 |---|---|---|
-| Sign rule | `True` → `-qty`, `False` → `+qty` | [prices.py:79](../src/collectors/prices.py#L79) |
-| Accumulation | running sum on every aggTrade | [prices.py:418](../src/collectors/prices.py#L418) |
-| Reset behaviour | never reset in-process (survives re-seed) | [prices.py:256](../src/collectors/prices.py#L256), [prices.py:344](../src/collectors/prices.py#L344) |
+| Sign rule | `True` → `-qty`, `False` → `+qty` | `compute_cvd_delta` |
+| Accumulation | running sum on every aggTrade | `_on_trade` |
+| Reset behaviour | session-anchored — reset to 0 at each Dhaka §7 window boundary (Option A); survives re-seed within a window | `_maybe_roll_session_cvd`, `CVD_SESSION_ANCHOR` |
 
-**KNOWN LIMITATION — CVD is sign-only downstream.** The bias engine consumes only `sign(cvd)`, never magnitude (see §2.6). The raw running sum is unbounded and not session-anchored, so its absolute value carries no normalised meaning; it is exposed in the snapshot as an extension field but used only for its sign.
+**KNOWN LIMITATION — CVD is sign-only downstream.** The bias engine consumes only `sign(cvd)`, never magnitude (see §2.6), because BTC and PAXG CVD scales differ ~20×. Session-anchoring (Option A) bounds CVD to the current window and makes the snapshot magnitude a readable per-window figure, but the cross-asset scale gap keeps the bias sign-only.
+
+**KNOWN LIMITATION — CVD undercounts across a WS reconnect.** aggTrades have no REST backfill, so trades printing during a WebSocket outage are permanently missing from the running sum. If the outage does not cross a session-window boundary (so `_maybe_roll_session_cvd` doesn't zero it), post-reconnect CVD = pre-outage partial sum + post-reconnect trades — an undercount of the current window's true flow. Impact is bounded (the §2 sign rule is never inverted; the bias uses sign-only behind a per-asset magnitude floor) and it self-heals at the next window roll. Intentionally left as-is: the only "repair" — resetting CVD on reconnect — would discard valid pre-outage flow, which is strictly worse.
 
 ---
 

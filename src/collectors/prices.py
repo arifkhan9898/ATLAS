@@ -283,6 +283,12 @@ class AssetState:
     symbol: str
     klines: Deque[Kline] = field(default_factory=lambda: deque(maxlen=KLINE_SEED_LIMIT))
     last_price: float | None = None
+    # Session-anchored running CVD (Option A): zeroed at each Dhaka §7 window boundary
+    # by _maybe_roll_session_cvd, NOT on re-seed. KNOWN CAVEAT: aggTrades aren't REST-
+    # backfilled, so a WS outage that doesn't cross a boundary leaves this undercounting
+    # the window's true flow until the next roll — bounded (bias is sign-only; the §2
+    # sign rule never inverts) and self-healing; a reset-on-reconnect would only discard
+    # valid pre-outage flow, so it is intentionally left as-is.
     cvd: float = 0.0
     # Set on ANY message for this symbol (trade OR kline) and on a successful seed.
     # Drives the staleness guard so quiet PAXG periods aren't falsely flagged: kline
