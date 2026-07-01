@@ -125,7 +125,9 @@ and **share a format class**. Otherwise computes:
 - **Hot/cold:** beyond a per-family **inline deadband**, classify HOT/COLD in the metric's
   *strong* direction (respecting the inversion). Then take direction from
   `derive_directional_bias`: **HOT → the stored `*_dir_if_hot`; COLD → the opposite leg;
-  mixed legs stay mixed.** Actual data wins over the conditional "if hot."
+  mixed legs stay mixed** — EXCEPT a per-family COLD override (`_FAMILY_COLD_DIRS`) for
+  the §8 asymmetry: *unemployment* weak-side → XAU safe-haven **bullish**, not the "mixed"
+  a flip would give (CLAUDE.md §8). Actual data wins over the conditional "if hot."
 - Returns `{family, hot_cold, surprise, magnitude_m, btc_dir, xau_dir, conviction, multiplier, phrase}`.
 
 ### 3c. Conviction scaler

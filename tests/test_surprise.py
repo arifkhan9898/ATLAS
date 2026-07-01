@@ -299,3 +299,30 @@ def test_zero_forecast_pp_family_still_grades():
     # forecast still grades normally — the guard is relative-family only.
     r = compute_event_surprise(_ev("Core CPI m/m", "0.0%", "0.3%"))
     assert r is not None and r["hot_cold"] == "HOT"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Unemployment weak-side XAU is safe-haven bullish, per §8 (fix #12)
+# ═════════════════════════════════════════════════════════════════════════════
+def test_unemployment_weak_labor_xau_is_safe_haven_bullish():
+    # CLAUDE.md §8: rising unemployment (weak jobs, COLD) → XAU safe-haven BULLISH,
+    # not the "mixed" a symmetric flip of the HOT leg would give.
+    r = compute_event_surprise(_ev("Unemployment Rate", "4.0%", "4.4%"))
+    assert r is not None and r["hot_cold"] == "COLD"
+    assert r["btc_dir"] == "bullish"    # weak jobs → BTC bullish (unchanged)
+    assert r["xau_dir"] == "bullish"    # safe-haven bid (the §8 fix)
+
+
+def test_unemployment_strong_labor_xau_stays_mixed():
+    # The HOT side is unchanged: strong labor (low unemployment) → XAU mixed.
+    r = compute_event_surprise(_ev("Unemployment Rate", "4.0%", "3.6%"))
+    assert r is not None and r["hot_cold"] == "HOT"
+    assert r["btc_dir"] == "bearish" and r["xau_dir"] == "mixed"
+
+
+def test_nfp_miss_xau_stays_mixed_scoping_guard():
+    # Scoping guard: the safe-haven override is unemployment-only. A payrolls miss
+    # keeps XAU mixed (NFP is deliberately not in _FAMILY_COLD_DIRS).
+    r = compute_event_surprise(_ev("Non-Farm Payrolls", "200K", "50K"))
+    assert r is not None and r["hot_cold"] == "COLD"
+    assert r["xau_dir"] == "mixed"

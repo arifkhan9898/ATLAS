@@ -46,6 +46,16 @@ _FAMILY_HOT_DIRS: dict[str, tuple[str, str]] = {
 }
 _FLIP: dict[str, str] = {"bullish": "bearish", "bearish": "bullish", "mixed": "mixed"}
 
+# COLD (weak-side) legs that are NOT a clean flip of HOT — the CLAUDE.md §8 asymmetry.
+# Unemployment: a RISING rate (weak labor → COLD) is a classic safe-haven bid for gold,
+# so XAU is BULLISH on the weak side, not the "mixed" that flipping the HOT leg gives
+# (§8: "Weak jobs + rising unemployment → BTC bullish, XAU safe haven"). BTC is bullish
+# either way; only the XAU leg is corrected. NFP is intentionally NOT here — a payrolls
+# miss alone leaves gold genuinely mixed (its HOT xau leg is mixed and stays mixed).
+_FAMILY_COLD_DIRS: dict[str, tuple[str, str]] = {
+    "unemployment": ("bullish", "bullish"),
+}
+
 # Families whose surprise is measured in absolute percentage-points (vs. relative).
 _PP_FAMILIES = frozenset({"inflation", "unemployment", "rate"})
 
@@ -179,8 +189,9 @@ def compute_event_surprise(event: dict) -> dict | None:
       strong   = measure < 0 for 'unemployment' (LOWER unemployment = stronger
                  labor — the INVERSION), measure > 0 for every other family.
       hot_cold = INLINE when level==INLINE, else HOT if strong else COLD.
-      direction= the family's HOT legs, FLIPPED on COLD (mixed stays mixed); HOT
-                 and INLINE keep the hot legs.
+      direction= the family's HOT legs. On COLD, a per-family override
+                 (_FAMILY_COLD_DIRS) else the flipped HOT legs; HOT/INLINE keep the
+                 hot legs. Unemployment's COLD is asymmetric — §8 safe-haven XAU.
 
     Never raises — every guard above returns None instead of throwing.
     """
@@ -230,10 +241,13 @@ def compute_event_surprise(event: dict) -> dict | None:
 
     hot_cold = "INLINE" if level == "INLINE" else ("HOT" if strong else "COLD")
 
-    # DIRECTION — start from the family's HOT legs; flip BOTH on a COLD print.
+    # DIRECTION — start from the family's HOT legs. On COLD, a per-family override
+    # (the §8 asymmetry, e.g. unemployment's safe-haven XAU) or else the flipped legs.
     btc_hot, xau_hot = _FAMILY_HOT_DIRS[family]
     if hot_cold == "COLD":
-        btc_dir, xau_dir = _FLIP[btc_hot], _FLIP[xau_hot]
+        btc_dir, xau_dir = _FAMILY_COLD_DIRS.get(
+            family, (_FLIP[btc_hot], _FLIP[xau_hot])
+        )
     else:  # HOT or INLINE keep the hot legs
         btc_dir, xau_dir = btc_hot, xau_hot
 
