@@ -59,6 +59,8 @@ CAUTION_MINUTES = 90        # Tier 1 within this many minutes  → CAUTIOUS (red
 SESSION_RED_MINUTES = 45    # Tier 1 within this many minutes  → force session quality RED
 NEWS_MEDIUM_MINUTES = 240   # Tier 1 within this many minutes  → news_risk_level MEDIUM
                             # (beyond this, and Tier 1 only this session, risk is LOW)
+PRE_EVENT_WARNING_MINUTES = 45  # fire the §9 Type B Pre-Event Warning once a Tier 1 event
+                                # is within this many minutes (Telegram + Discord)
 
 # ── Bias thresholds (CLAUDE.md §5) ───────────────────────────────────────────
 BIAS_STRONG = 60           # bias_strength strictly above this = strong/actionable lean

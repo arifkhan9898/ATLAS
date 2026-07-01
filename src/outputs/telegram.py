@@ -26,17 +26,23 @@ Run the live send + scheduler demo with:  python -m src.outputs.telegram
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta
 
 import pytz
 
-from src.collectors.calendar import get_events_for_day
+from src.collectors.calendar import (
+    derive_directional_bias,
+    get_events_for_day,
+    get_next_tier1_event,
+)
 from config.settings import (
     BTC_SYMBOL,
     DHAKA_TZ,
     MORNING_BRIEF_HOUR,
     MORNING_BRIEF_MINUTE,
     POST_EVENT_BLACKOUT_MINUTES,
+    PRE_EVENT_WARNING_MINUTES,
     STANDDOWN_MINUTES,
     TELEGRAM_API_BASE,
     TELEGRAM_TIMEOUT,
@@ -45,6 +51,8 @@ from config.settings import (
 )
 from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
+from src.outputs.alert_log import record_alert
+from src.outputs.discord import send_discord_message
 
 logger = logging.getLogger(__name__)
 
@@ -424,14 +432,23 @@ async def send_telegram_message(text: str, *, label: str = "message") -> bool:
         return False
 
 
-async def generate_and_send_brief(collector) -> bool:
-    """Build the brief from LIVE state and send it. Returns the send result.
+def _html_to_plain(html: str) -> str:
+    """Strip HTML tags + unescape entities for the plain-text (Discord) mirror.
 
-    Pulls both snapshots from the running PriceCollector, assembles the full
-    AtlasState + day schedule + today's events for the current Dhaka day, renders
-    the brief, and sends. Stale / unavailable snapshots don't block the send — the
-    events and session plan are valid regardless, and the bias lines carry the
-    "data stale" note (CLAUDE.md §11 graceful degradation).
+    The Telegram brief is HTML; Discord renders plain text, so drop the tags and
+    reverse html_escape (&amp; LAST so an escaped "&lt;" isn't double-decoded).
+    """
+    text = re.sub(r"<[^>]+>", "", html)
+    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+async def generate_and_send_brief(collector) -> bool:
+    """Build the brief from LIVE state and send it to BOTH channels. True if any delivered.
+
+    Assembles the full AtlasState + day schedule + today's events for the current Dhaka
+    day, sends the HTML version to Telegram and a plain-text mirror to Discord (§9 —
+    "Discord mirrors all three"), and records it to the alert log. Stale / unavailable
+    snapshots don't block the send (CLAUDE.md §11 graceful degradation).
     """
     now = _dhaka_now()
     btc_snap = collector.snapshot(BTC_SYMBOL)
@@ -442,7 +459,88 @@ async def generate_and_send_brief(collector) -> bool:
     todays_events = get_events_for_day(now)
 
     text = format_morning_brief(state, day_schedule, todays_events)
-    return await send_telegram_message(text, label="Morning Brief")
+    tg_ok = await send_telegram_message(text, label="Morning Brief")
+    dc_ok = await send_discord_message(_html_to_plain(text))
+    record_alert({
+        "type": "MORNING_BRIEF",
+        "delivered": tg_ok or dc_ok,
+        "channels": {"telegram": tg_ok, "discord": dc_ok},
+    })
+    return tg_ok or dc_ok
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Pre-Event Warning (§9 Type B) — fires once ~45 min before a Tier-1 event
+# ═════════════════════════════════════════════════════════════════════════════
+def should_send_pre_event(minutes, event_id, sent_ids) -> bool:
+    """True when a Tier-1 event is inside the [0, PRE_EVENT_WARNING_MINUTES] window and
+    hasn't been warned yet (deduped by event_id — the warning fires exactly once)."""
+    return (
+        minutes is not None
+        and 0 <= minutes <= PRE_EVENT_WARNING_MINUTES
+        and event_id is not None
+        and event_id not in sent_ids
+    )
+
+
+def format_pre_event_warning(event: dict, minutes: int, now: datetime) -> str:
+    """§9 Type B Pre-Event Warning — PLAIN text (sent to both channels).
+
+    Names the event, minutes until + Dhaka time, tier, the expected-if-hot BTC/XAU
+    directions (the §8 CPI/PCE divergence flagged), and the explicit standdown window.
+    """
+    name = event.get("name", "event")
+    tier = event.get("tier", 1)
+    btc_dir, xau_dir = derive_directional_bias(name)
+    event_time = ""
+    dt_str = event.get("datetime_dhaka")
+    if dt_str:
+        try:
+            event_time = datetime.fromisoformat(str(dt_str)).strftime("%H:%M")
+        except (ValueError, TypeError):
+            event_time = ""
+    standdown_at = now + timedelta(minutes=max(0, minutes - STANDDOWN_MINUTES))
+    divergence = {btc_dir, xau_dir} == {"bullish", "bearish"}
+    lines = [
+        "⚠️ ATLAS PRE-EVENT WARNING",
+        f"{name} (Tier {tier}) in {minutes} min"
+        + (f" — {event_time} Dhaka" if event_time else ""),
+        f"If hot: BTC {btc_dir} · XAU {xau_dir}"
+        + (" — DIVERGENCE (the exploitable BTC-down / XAU-up split)" if divergence else ""),
+        f"Stand down from {standdown_at:%H:%M} through the print.",
+        "Wait for the 3rd candle; never trade the first 1-2 (retail noise).",
+        "ATLAS · advisory only",
+    ]
+    return "\n".join(lines)
+
+
+async def check_and_send_pre_event(sent_ids: set) -> bool:
+    """Send the §9 Type B warning ONCE when a Tier-1 event enters the warning window.
+
+    ``sent_ids`` is a caller-owned set of already-warned event_ids that persists across
+    calls, so the warning fires exactly once per event. Sends to Telegram + Discord,
+    records it, and marks it sent. Returns True if a warning went out. Never raises.
+    Directions come from the calendar event (§8), so no live collector is needed.
+    """
+    now = _dhaka_now()
+    event, minutes = get_next_tier1_event(now)
+    if event is None:
+        return False
+    event_id = event.get("event_id") or event.get("name")
+    if not should_send_pre_event(minutes, event_id, sent_ids):
+        return False
+    text = format_pre_event_warning(event, minutes, now)
+    tg_ok = await send_telegram_message(html_escape(text), label="Pre-Event Warning")
+    dc_ok = await send_discord_message(text)
+    sent_ids.add(event_id)
+    record_alert({
+        "type": "PRE_EVENT",
+        "delivered": tg_ok or dc_ok,
+        "channels": {"telegram": tg_ok, "discord": dc_ok},
+        "headline": event.get("name", ""),
+        "minutes": minutes,
+    })
+    return tg_ok or dc_ok
 
 
 def schedule_morning_brief(collector, scheduler=None):

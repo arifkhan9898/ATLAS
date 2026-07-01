@@ -362,3 +362,90 @@ def test_send_missing_secret_warning_names_label(monkeypatch, caplog):
     assert result is False
     assert "breaking alert not sent" in caplog.text
     assert "brief not sent" not in caplog.text
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Part 3 — full category coverage: morning-brief Discord mirror + Pre-Event (B)
+# ═════════════════════════════════════════════════════════════════════════════
+def test_html_to_plain_strips_tags_and_unescapes():
+    assert tg._html_to_plain("<b>ATLAS</b> — S&amp;P 500 &lt;up&gt;") == "ATLAS — S&P 500 <up>"
+
+
+def test_should_send_pre_event_window_and_dedup():
+    sent = set()
+    assert tg.should_send_pre_event(30, "CPI_1", sent) is True    # inside 45-min window, new
+    assert tg.should_send_pre_event(45, "CPI_1", sent) is True    # inclusive boundary
+    assert tg.should_send_pre_event(60, "CPI_1", sent) is False   # outside the window
+    assert tg.should_send_pre_event(None, "CPI_1", sent) is False
+    sent.add("CPI_1")
+    assert tg.should_send_pre_event(30, "CPI_1", sent) is False   # already warned → dedup
+
+
+def test_format_pre_event_warning_has_core_fields_and_divergence():
+    now = datetime(2026, 7, 1, 18, 0, tzinfo=DHAKA)
+    event = {"name": "US Core CPI m/m", "tier": 1,
+             "datetime_dhaka": "2026-07-01T18:42:00+06:00", "event_id": "CPI_x"}
+    text = tg.format_pre_event_warning(event, 42, now)
+    assert "PRE-EVENT WARNING" in text
+    assert "US Core CPI m/m" in text and "42 min" in text
+    assert "Stand down" in text
+    assert "DIVERGENCE" in text          # CPI → BTC bearish / XAU bullish oppose (§8)
+
+
+def test_generate_and_send_brief_mirrors_to_both_channels(monkeypatch):
+    import asyncio
+
+    tgs, dcs, logged = [], [], []
+
+    async def fake_tg(text, *, label="x"):
+        tgs.append(text)
+        return True
+
+    async def fake_dc(content):
+        dcs.append(content)
+        return True
+
+    monkeypatch.setattr(tg, "send_telegram_message", fake_tg)
+    monkeypatch.setattr(tg, "send_discord_message", fake_dc)
+    monkeypatch.setattr(tg, "record_alert", lambda r: logged.append(r))
+
+    class _Col:
+        def snapshot(self, sym):
+            return {"price": 100.0, "change_1h": 0.0, "change_24h": 0.0, "atr_pct": 50.0,
+                    "vwap": 100.0, "above_vwap": False, "spark": [], "cvd": 0.0,
+                    "is_stale": False, "last_update": "2026-07-01T18:00:00+06:00"}
+
+    assert asyncio.run(tg.generate_and_send_brief(_Col())) is True
+    assert len(tgs) == 1 and len(dcs) == 1               # BOTH channels received it
+    assert logged and logged[0]["type"] == "MORNING_BRIEF"
+    assert logged[0]["channels"] == {"telegram": True, "discord": True}
+
+
+def test_check_and_send_pre_event_fires_once_then_dedups(monkeypatch):
+    import asyncio
+
+    sends, logged = [], []
+    event = {"name": "US Core CPI m/m", "tier": 1,
+             "datetime_dhaka": "2026-07-01T18:42:00+06:00", "event_id": "CPI_x"}
+    monkeypatch.setattr(tg, "get_next_tier1_event", lambda now: (event, 30))
+
+    async def fake_tg(text, *, label="x"):
+        sends.append(("tg", text))
+        return True
+
+    async def fake_dc(content):
+        sends.append(("dc", content))
+        return True
+
+    monkeypatch.setattr(tg, "send_telegram_message", fake_tg)
+    monkeypatch.setattr(tg, "send_discord_message", fake_dc)
+    monkeypatch.setattr(tg, "record_alert", lambda r: logged.append(r))
+
+    sent_ids = set()
+    assert asyncio.run(tg.check_and_send_pre_event(sent_ids)) is True
+    assert [s[0] for s in sends] == ["tg", "dc"]         # BOTH channels
+    assert "CPI_x" in sent_ids and logged[0]["type"] == "PRE_EVENT"
+
+    # Same event still in-window → deduped, nothing more sent.
+    assert asyncio.run(tg.check_and_send_pre_event(sent_ids)) is False
+    assert len(sends) == 2                                # unchanged

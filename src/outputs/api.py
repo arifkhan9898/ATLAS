@@ -71,7 +71,7 @@ from src.collectors.prices import PriceCollector
 from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
 from src.engine.surprise import compute_event_surprise
-from src.outputs.telegram import schedule_morning_brief
+from src.outputs.telegram import check_and_send_pre_event, schedule_morning_brief
 
 logger = logging.getLogger(__name__)
 
@@ -461,6 +461,9 @@ async def _rebuild_loop(app: FastAPI) -> None:
             state = _build_current_state(app)
             holder.set(state)              # single-writer swap — NEVER mutate in place
             await manager.broadcast(state)
+            # §9 Type B: fire the pre-event warning once when a Tier-1 event nears
+            # (dedup set persists on app.state). Inside the try → failure-isolated.
+            await check_and_send_pre_event(app.state.sent_pre_event_ids)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one bad rebuild must not kill the heartbeat
@@ -558,6 +561,7 @@ async def lifespan(app: FastAPI):
     app.state.started_at = _now_dhaka()
     app.state.background_tasks = []
     app.state.scheduler = None
+    app.state.sent_pre_event_ids = set()   # §9 Type B dedup — warn each Tier-1 event once
 
     # Quiet the benign Windows Proactor reset spam (page reloads / StrictMode churn)
     # without hiding real loop errors. Harmless on non-Windows loops too.
