@@ -544,3 +544,21 @@ def test_assembly_naive_now_is_treated_as_dhaka():
     state = brain.build_atlas_state(datetime(2026, 6, 25, 18, 0), snap(), snap())
     parsed = datetime.fromisoformat(state["last_updated"])
     assert parsed.utcoffset() == timedelta(hours=6)
+
+
+# ── None-field robustness (fix #7/#8): present-but-None must not crash ────────
+def test_compute_asset_bias_tolerates_none_fields():
+    # A degraded/synthetic snapshot with explicit None fields must not crash — a bare
+    # .get(key, default) only covers an ABSENT key, so a present None would reach the
+    # arithmetic. All signals flat → NEUTRAL.
+    s = {"price": None, "vwap": None, "change_1h": None, "change_24h": None,
+         "cvd": None, "is_stale": True}
+    assert brain.compute_asset_bias(s)["bias"] == "NEUTRAL"
+
+
+def test_build_atlas_state_tolerates_none_atr_pct():
+    # atr_pct=None must not crash build_active_alerts / assembly — the rebuild loop
+    # depends on build_atlas_state never throwing (CLAUDE.md §11).
+    now = datetime(2026, 6, 25, 18, 0, tzinfo=DHAKA)
+    state = brain.build_atlas_state(now, snap(atr_pct=None), snap(atr_pct=None))
+    assert isinstance(state["active_alerts"], list) and state["active_alerts"]

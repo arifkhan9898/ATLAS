@@ -323,8 +323,9 @@ def merge_calendars(
       • Take hardcoded events dated strictly AFTER the current week's end (future
         weeks the "this-week" feed can't see).
       • DROP hardcoded events within (or before) the current week — live owns this
-        week, so there are no duplicates and no stale past entries.
-      • Return the union, sorted ascending by datetime.
+        week, so there are no stale past entries.
+      • De-dup by event_id (a feed can emit a release twice — a revision row beside
+        the original), then return the union sorted ascending by datetime.
     """
     _week_start, week_end = current_week_range(now)
 
@@ -332,8 +333,15 @@ def merge_calendars(
         e for e in hardcoded_events if _parse(e["datetime_dhaka"]) > week_end
     ]
     merged = list(live_events) + future_hardcoded
-    merged.sort(key=lambda e: _parse(e["datetime_dhaka"]))
-    return merged
+    # De-dup by event_id — a feed can emit the same release twice (revision + original),
+    # and a live row can collide with a future-hardcoded one. Keep the LAST occurrence
+    # (a later/revised row wins). Events without an event_id fall back to name@time so
+    # genuinely distinct events are never wrongly merged.
+    deduped: dict = {}
+    for e in merged:
+        key = e.get("event_id") or f"{e.get('name')}@{e.get('datetime_dhaka')}"
+        deduped[key] = e
+    return sorted(deduped.values(), key=lambda e: _parse(e["datetime_dhaka"]))
 
 
 # ═════════════════════════════════════════════════════════════════════════════

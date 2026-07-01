@@ -508,6 +508,29 @@ def _silence_benign_proactor_errors(loop, context) -> None:
     loop.default_exception_handler(context)
 
 
+async def _shutdown_lifespan(app: FastAPI) -> None:
+    """Cancel background tasks, stop the scheduler + collector, await cancellations.
+
+    Idempotent and defensive (all reads via getattr) so it is safe on a FAILED,
+    partial startup as well as on normal shutdown. Swallows CancelledError + any
+    teardown error — nothing left dangling either way (CLAUDE.md §11).
+    """
+    logger.info("ATLAS service shutting down — cancelling background tasks…")
+    collector = getattr(app.state, "collector", None)
+    if collector is not None:
+        collector.stop()
+    tasks = getattr(app.state, "background_tasks", []) or []
+    for task in tasks:
+        task.cancel()
+    scheduler = getattr(app.state, "scheduler", None)
+    if scheduler is not None:
+        with contextlib.suppress(Exception):
+            scheduler.shutdown(wait=False)
+    # Await every cancellation; swallow CancelledError + any teardown error.
+    await asyncio.gather(*tasks, return_exceptions=True)
+    logger.info("ATLAS service shutdown complete — no tasks left dangling.")
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     """Own every background task's lifecycle: ordered startup, clean shutdown.
@@ -549,59 +572,58 @@ async def lifespan(app: FastAPI):
         yield
         return
 
-    # ── 1–2. Collector: the ONLY writer of its AssetState; start streaming. ──
-    app.state.collector = PriceCollector()
-    collector_task = asyncio.create_task(app.state.collector.run(), name="atlas_prices")
-    app.state.background_tasks.append(collector_task)
+    # ── 1–8. STARTUP. Wrapped so a failure AFTER the collector task is created still
+    #        tears everything down — the yield's finally alone only covers post-yield,
+    #        so without this a throw in steps 6–8 would leak the price WS task.
+    try:
+        # ── 1–2. Collector: the ONLY writer of its AssetState; start streaming. ──
+        app.state.collector = PriceCollector()
+        collector_task = asyncio.create_task(app.state.collector.run(), name="atlas_prices")
+        app.state.background_tasks.append(collector_task)
 
-    # ── 3. Wait for both symbols live before building anything off a cold socket. ──
-    ready = await wait_for_collector_ready(app.state.collector, STARTUP_READY_TIMEOUT)
-    logger.info("Price collector ready=%s (BTC + PAXG seeded/live)", ready)
+        # ── 3. Wait for both symbols live before building anything off a cold socket. ──
+        ready = await wait_for_collector_ready(app.state.collector, STARTUP_READY_TIMEOUT)
+        logger.info("Price collector ready=%s (BTC + PAXG seeded/live)", ready)
 
-    # ── 4. One calendar refresh so events are live before the first build. ──
-    source = await refresh_calendar(_now_dhaka())
-    logger.info("Calendar refreshed at startup — source=%s", source.upper())
+        # ── 4. One calendar refresh so events are live before the first build. ──
+        source = await refresh_calendar(_now_dhaka())
+        logger.info("Calendar refreshed at startup — source=%s", source.upper())
 
-    # ── 5. Silent-seed the news store so poll one never alerts on the backlog and
-    #       the first state's breaking-news feed is warm (Session 6 guarantee). ──
-    await poll_once(first_pass=True)
-    logger.info("News store silent-seeded (0 alerts on the backlog).")
+        # ── 5. Silent-seed the news store so poll one never alerts on the backlog and
+        #       the first state's breaking-news feed is warm (Session 6 guarantee). ──
+        await poll_once(first_pass=True)
+        logger.info("News store silent-seeded (0 alerts on the backlog).")
 
-    # ── 6. Build the FIRST AtlasState synchronously → /api/state & /ws never see None. ──
-    app.state.holder.set(_build_current_state(app))
-    logger.info("First AtlasState built — server ready to serve.")
+        # ── 6. Build the FIRST AtlasState synchronously → /api/state & /ws never see None. ──
+        app.state.holder.set(_build_current_state(app))
+        logger.info("First AtlasState built — server ready to serve.")
 
-    # ── 7. ONE shared scheduler for BOTH periodic jobs (calendar + morning brief). ──
-    scheduler = schedule_calendar_refresh()              # fresh Dhaka-tz scheduler…
-    schedule_morning_brief(app.state.collector, scheduler)  # …both jobs on the same one
-    scheduler.start()
-    app.state.scheduler = scheduler
-    logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")
+        # ── 7. ONE shared scheduler for BOTH periodic jobs (calendar + morning brief). ──
+        scheduler = schedule_calendar_refresh()              # fresh Dhaka-tz scheduler…
+        schedule_morning_brief(app.state.collector, scheduler)  # …both jobs on the same one
+        scheduler.start()
+        app.state.scheduler = scheduler
+        logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")
 
-    # ── 8. Remaining background loops (handles stored for clean shutdown). ──
-    app.state.background_tasks.append(
-        asyncio.create_task(_news_monitor_loop(), name="atlas_news")
-    )
-    app.state.background_tasks.append(
-        asyncio.create_task(_rebuild_loop(app), name="atlas_rebuild")
-    )
-    logger.info("Background loops running — news monitor + rebuild heartbeat.")
+        # ── 8. Remaining background loops (handles stored for clean shutdown). ──
+        app.state.background_tasks.append(
+            asyncio.create_task(_news_monitor_loop(), name="atlas_news")
+        )
+        app.state.background_tasks.append(
+            asyncio.create_task(_rebuild_loop(app), name="atlas_rebuild")
+        )
+        logger.info("Background loops running — news monitor + rebuild heartbeat.")
+    except BaseException:
+        # Startup failed after tasks were created → tear them down, then re-raise so
+        # uvicorn aborts cleanly (no dangling price WS task / scheduler).
+        await _shutdown_lifespan(app)
+        raise
 
     try:
         yield  # ── 9. server now accepts connections ──
     finally:
-        # ── 10. Clean shutdown: cancel tasks, stop scheduler, stop collector. ──
-        logger.info("ATLAS service shutting down — cancelling background tasks…")
-        if app.state.collector is not None:
-            app.state.collector.stop()
-        for task in app.state.background_tasks:
-            task.cancel()
-        if app.state.scheduler is not None:
-            with contextlib.suppress(Exception):
-                app.state.scheduler.shutdown(wait=False)
-        # Await every cancellation; swallow CancelledError + any teardown error.
-        await asyncio.gather(*app.state.background_tasks, return_exceptions=True)
-        logger.info("ATLAS service shutdown complete — no tasks left dangling.")
+        # ── 10. Clean shutdown (cancel tasks, stop scheduler + collector). ──
+        await _shutdown_lifespan(app)
 
 
 def create_app() -> FastAPI:
@@ -705,11 +727,16 @@ def create_app() -> FastAPI:
         manager: ConnectionManager = websocket.app.state.manager
         holder: StateHolder = websocket.app.state.holder
         await websocket.accept()
-        manager.connect(websocket)
         try:
+            # Send the current state BEFORE registering for broadcasts, so this
+            # initial send can never overlap a concurrent rebuild-loop broadcast on the
+            # same socket (ASGI sends are not concurrency-safe). The client joins the
+            # broadcast set only AFTER its first frame is delivered — at worst it misses
+            # one ~30s beat, which the next broadcast covers.
             state = holder.get()
             if state is not None:
                 await websocket.send_json(state)
+            manager.connect(websocket)
             while True:
                 # Block until the client sends (ignored) or disconnects.
                 await websocket.receive_text()

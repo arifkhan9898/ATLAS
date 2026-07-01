@@ -512,3 +512,47 @@ def test_merge_event_reactions_dedupes_by_msg():
 def test_merge_event_reactions_empty_is_passthrough():
     alerts = [{"type": "INFO", "time": "17:00", "msg": "x"}]
     assert merge_event_reactions(alerts, []) == alerts
+
+
+# ── _shutdown_lifespan: the failed-startup cleanup path (fix #15) ─────────────
+def test_shutdown_lifespan_safe_on_partial_state():
+    import types
+
+    from src.outputs import api
+
+    app = types.SimpleNamespace(
+        state=types.SimpleNamespace(background_tasks=[], scheduler=None, collector=None)
+    )
+    asyncio.run(api._shutdown_lifespan(app))   # must not raise on empty/partial state
+
+
+def test_shutdown_lifespan_cancels_tasks_and_stops_collector():
+    import types
+
+    from src.outputs import api
+
+    async def _run():
+        started = asyncio.Event()
+
+        async def _never():
+            started.set()
+            await asyncio.sleep(3600)
+
+        task = asyncio.create_task(_never())
+        await started.wait()   # ensure it's actually running before we tear down
+
+        class _Col:
+            stopped = False
+
+            def stop(self):
+                self.stopped = True
+
+        col = _Col()
+        app = types.SimpleNamespace(
+            state=types.SimpleNamespace(background_tasks=[task], scheduler=None, collector=col)
+        )
+        await api._shutdown_lifespan(app)
+        assert task.cancelled() or task.done()   # the leaked task is cancelled + awaited
+        assert col.stopped is True               # the collector is stopped
+
+    asyncio.run(_run())

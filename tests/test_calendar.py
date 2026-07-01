@@ -476,3 +476,18 @@ def test_classify_tier_regressions():
     assert cal.classify_tier("Advance GDP q/q", "High") == 1      # special-case path
     assert cal.classify_tier("PPI m/m", "Medium") == 2            # Tier 2 keyword
     assert cal.classify_tier("Federal Funds Rate", "High") == 1   # rate decision
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# merge_calendars de-dups duplicate live rows (fix #10)
+# ═════════════════════════════════════════════════════════════════════════════
+def test_merge_dedups_duplicate_live_rows():
+    now = datetime(2026, 7, 15, 12, 0, tzinfo=DHAKA)
+    original = cal.enrich_event(cal.parse_feed_entry(raw_cpi()))
+    revision = {**original, "actual": "0.9%"}     # same event_id, a revised actual
+    merged = cal.merge_calendars([original, revision], [], now)
+    same = [e for e in merged if e["event_id"] == original["event_id"]]
+    assert len(same) == 1                          # collapsed to one row
+    assert same[0]["actual"] == "0.9%"             # the LAST (revised) row wins
+    ids = [e["event_id"] for e in merged]
+    assert len(ids) == len(set(ids))               # no duplicate event_ids overall

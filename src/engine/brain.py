@@ -103,6 +103,18 @@ def _sign(value: float) -> int:
     return (value > 0) - (value < 0)
 
 
+def _num(d: dict, key: str, default: float = 0.0) -> float:
+    """``dict.get`` that coalesces a present-but-None value to ``default``.
+
+    A snapshot field can arrive as an explicit None on a degraded / synthetic input;
+    a bare .get(key, default) only substitutes the default for an ABSENT key, so a
+    present None would flow into the arithmetic and crash (None > int, None - float,
+    f"{None:.0f}"). This keeps the pure layer §11-graceful on any snapshot shape.
+    """
+    v = d.get(key, default)
+    return default if v is None else v
+
+
 def _fmt_countdown(minutes: int) -> str:
     """Human countdown: 102 → '1h 42m', 42 → '42m', 0 → '0m'."""
     minutes = max(0, minutes)
@@ -154,11 +166,11 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
     actually driving the lean, in plain English; if the snapshot is stale it ends
     with the "(last known — data stale)" note so a frozen read is never trusted.
     """
-    price = snapshot.get("price", 0.0)
-    vwap = snapshot.get("vwap", 0.0)
-    change_1h = snapshot.get("change_1h", 0.0)
-    change_24h = snapshot.get("change_24h", 0.0)
-    cvd = snapshot.get("cvd", 0.0)
+    price = _num(snapshot, "price")
+    vwap = _num(snapshot, "vwap")
+    change_1h = _num(snapshot, "change_1h")
+    change_24h = _num(snapshot, "change_24h")
+    cvd = _num(snapshot, "cvd")
     is_stale = bool(snapshot.get("is_stale", False))
 
     # Per-asset full-vote denominators (absent symbol → the BTC scalars in settings).
@@ -401,7 +413,7 @@ def build_active_alerts(state_parts: dict) -> list[dict]:
 
     btc_snap = state_parts["btc_snapshot"]
     xau_snap = state_parts["xau_snapshot"]
-    btc_atr = btc_snap.get("atr_pct", 0.0)
+    btc_atr = _num(btc_snap, "atr_pct")
 
     name = state_parts.get("next_event_name")
     minutes = state_parts.get("next_event_minutes")
@@ -442,7 +454,7 @@ def build_active_alerts(state_parts: dict) -> list[dict]:
         })
 
     # ── WARNING: gold-only volatility spike (clears the higher XAU bar) — T5. ──
-    xau_atr = xau_snap.get("atr_pct", 0.0)
+    xau_atr = _num(xau_snap, "atr_pct")
     if xau_atr > ATR_SPIKE_PERCENTILE_XAU:
         warning.append({
             "type": "WARNING",
