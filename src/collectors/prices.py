@@ -17,10 +17,12 @@ Two layers, mirroring Session 1's purity discipline:
             reconnect (so a stream gap never leaves a stale/corrupt rolling window),
             and a per-asset staleness guard driven by last_message_time.
 
-THE CRITICAL CVD RULE (CLAUDE.md §2): Binance aggTrade field "m" IS is_buyer_maker.
-is_buyer_maker=True means the SELLER was the aggressor → NEGATIVE CVD delta. This
-is a hard rule across all of Arif's systems and is encoded once, in
-compute_cvd_delta. Never invert it.
+THE CRITICAL CVD RULE (CLAUDE.md §2): Binance "m" IS is_buyer_maker; is_buyer_maker=
+True means the SELLER was the aggressor → NEGATIVE contribution. Encoded canonically
+in compute_cvd_delta (the per-trade reference). The LIVE CVD, however, is DERIVED from
+the klines' taker-buy volume (compute_kline_cvd, Option C) — same sign convention, but
+gap-proof across a WS reconnect (the re-seed reconstructs it) and session-anchored by
+window filtering. Never invert the rule.
 
 Run the live demo with:  python -m src.collectors.prices
 """
@@ -58,13 +60,13 @@ from config.settings import (
 # Pure, network-free Session-1 clock primitive — used only to detect the Dhaka
 # window boundary at which CVD session-anchors. session.py imports nothing from
 # collectors, so this is a one-directional dependency (no import cycle).
-from src.engine.session import current_window_name
+from src.engine.session import current_window_open
 
 logger = logging.getLogger(__name__)
 
-# A "kline" inside this module is a normalised dict with float OHLCV plus the
-# candle's open_time (ms) and whether it has closed. Both the REST seed rows and
-# the WS kline payloads are coerced into this single shape (see the parsers).
+# A "kline" inside this module is a normalised dict with float OHLCV, the candle's
+# open_time (ms), its taker-buy base volume (→ CVD, Option C), and whether it has
+# closed. Both the REST seed rows and the WS kline payloads coerce to this shape.
 Kline = dict
 
 # Candles 1h ago = 12 * 5m. change_1h compares against the close this many bars back.
@@ -90,6 +92,28 @@ def compute_cvd_delta(quantity: float, is_buyer_maker: bool) -> float:
     Never invert this. The running sum of these deltas is Cumulative Volume Delta.
     """
     return -quantity if is_buyer_maker else quantity
+
+
+def compute_kline_cvd(klines: list[Kline]) -> float:
+    """CVD over the given candles, derived from Binance taker-buy volume (gap-proof).
+
+    Per candle the aggressive-BUY volume is Binance's taker-buy base volume and the
+    aggressive-SELL volume is ``volume - taker_buy_base``, so the signed contribution
+    is ``2*taker_buy_base - volume`` — the SAME §2 convention as ``compute_cvd_delta``
+    (a buyer-is-taker fill is the +delta side). Summed over the candles, this is CVD.
+
+    Because klines are REST-seedable, this reconstructs CVD from history on every
+    reconnect — no dependence on the gap-prone aggTrade stream (this is what makes it
+    gap-proof). A candle missing ``taker_buy_base`` (malformed) contributes 0.
+    """
+    total = 0.0
+    for k in klines:
+        taker_buy = k.get("taker_buy_base")
+        volume = k.get("volume")
+        if taker_buy is None or volume is None:
+            continue  # malformed candle → contributes 0
+        total += 2.0 * taker_buy - volume
+    return total
 
 
 def compute_atr(klines: list[Kline], period: int) -> float:
@@ -245,6 +269,7 @@ def _parse_rest_kline(row: list) -> Kline:
         "low": float(row[3]),
         "close": float(row[4]),
         "volume": float(row[5]),
+        "taker_buy_base": float(row[9]),   # aggressive-buy base volume → CVD (Option C)
         "closed": True,
     }
 
@@ -258,6 +283,7 @@ def _parse_ws_kline(k: dict) -> Kline:
         "low": float(k["l"]),
         "close": float(k["c"]),
         "volume": float(k["v"]),
+        "taker_buy_base": float(k["V"]),   # aggressive-buy base volume → CVD (Option C)
         "closed": bool(k["x"]),
     }
 
@@ -283,13 +309,9 @@ class AssetState:
     symbol: str
     klines: Deque[Kline] = field(default_factory=lambda: deque(maxlen=KLINE_SEED_LIMIT))
     last_price: float | None = None
-    # Session-anchored running CVD (Option A): zeroed at each Dhaka §7 window boundary
-    # by _maybe_roll_session_cvd, NOT on re-seed. KNOWN CAVEAT: aggTrades aren't REST-
-    # backfilled, so a WS outage that doesn't cross a boundary leaves this undercounting
-    # the window's true flow until the next roll — bounded (bias is sign-only; the §2
-    # sign rule never inverts) and self-healing; a reset-on-reconnect would only discard
-    # valid pre-outage flow, so it is intentionally left as-is.
-    cvd: float = 0.0
+    # NOTE: CVD is NOT stored — it is derived on demand in snapshot() from the klines'
+    # taker-buy volume (compute_kline_cvd, Option C), so it is gap-proof across a WS
+    # reconnect (the re-seed reconstructs it) and session-anchored by window filtering.
     # Set on ANY message for this symbol (trade OR kline) and on a successful seed.
     # Drives the staleness guard so quiet PAXG periods aren't falsely flagged: kline
     # messages keep proving liveness even when no trade prints.
@@ -319,9 +341,6 @@ class PriceCollector:
         }
         self._attempt = 0       # current backoff attempt; reset on a sustained read
         self._stop = False      # set by stop() to break the reconnect loop
-        # Current Session-1 window name (CLAUDE.md §7). CVD resets when this changes
-        # (session-anchored CVD). None until the first message observes a window.
-        self._session_key: str | None = None
 
     # ── Public control ───────────────────────────────────────────────────────
     @property
@@ -513,9 +532,6 @@ class PriceCollector:
             if state is None:
                 return  # a symbol we don't track
             now = _now_dhaka()
-            # Session-anchor CVD: reset at a Dhaka window boundary BEFORE folding in
-            # this message's trade, so the new delta lands in the fresh window.
-            self._maybe_roll_session_cvd(now)
             if kind == "aggTrade":
                 self._on_trade(state, data)
             elif kind.startswith("kline"):
@@ -527,43 +543,14 @@ class PriceCollector:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Dropped malformed price message: %s", exc)
 
-    def _maybe_roll_session_cvd(self, now: datetime) -> None:
-        """Session-anchor CVD: zero every symbol's running delta at each window roll.
-
-        CVD is anchored to the Session-1 Dhaka windows (CLAUDE.md §7) via
-        ``current_window_name``: the running sum measures net aggressive order flow
-        WITHIN the current window, not an unbounded total since process start. So
-        ``sign(cvd)`` reflects *this window's* flow (fresh, not stuck since startup)
-        and the snapshot magnitude is a readable per-window figure.
-
-        Detection is message-driven (called from _handle_message), so the reset
-        fires on the first trade/kline after a boundary — within ~1s for BTC. The
-        first call only records the window (CVD is already 0). Set
-        CVD_SESSION_ANCHOR=False for the legacy accumulate-forever behaviour.
-        """
-        if not CVD_SESSION_ANCHOR:
-            return
-        window = current_window_name(now)
-        if self._session_key is None:
-            self._session_key = window  # first observation — nothing to reset yet
-            return
-        if window == self._session_key:
-            return
-        previous, self._session_key = self._session_key, window
-        for state in self._assets.values():
-            state.cvd = 0.0
-        logger.info(
-            "CVD-SESSION-ROLL  %s -> %s @ %s Dhaka — reset CVD to 0 for %s",
-            previous, window, now.strftime("%H:%M:%S"), ", ".join(self._symbols),
-        )
-
     def _on_trade(self, state: AssetState, data: dict) -> None:
-        """aggTrade → update last price and running CVD (the §2 rule)."""
-        price = float(data["p"])
-        quantity = float(data["q"])
-        is_buyer_maker = bool(data["m"])  # Binance "m" IS is_buyer_maker
-        state.last_price = price
-        state.cvd += compute_cvd_delta(quantity, is_buyer_maker)
+        """aggTrade → update the last traded price.
+
+        CVD is NOT accumulated here — it is derived from the klines' taker-buy volume
+        in snapshot() (compute_kline_cvd, Option C), which is gap-proof across a
+        reconnect. This handler only keeps last_price fresh from the live tape.
+        """
+        state.last_price = float(data["p"])
 
     def _on_kline(self, state: AssetState, data: dict) -> None:
         """kline_5m update/close → upsert the rolling candle window.
@@ -580,7 +567,7 @@ class PriceCollector:
         Shape (CLAUDE.md §5 core) plus two additive EXTENSIONS the brain/dashboard
         genuinely need — flagged below; §5 stays canonical:
             price, change_1h, change_24h, atr_pct, vwap, above_vwap, spark,
-            cvd        ← EXTENSION: running CVD, for Session 3 bias
+            cvd        ← EXTENSION: kline-derived CVD (gap-proof), for Session 3 bias
             is_stale   ← EXTENSION: staleness guard (never show frozen as live)
             last_update← Dhaka-aware ISO timestamp of the last message/seed
         """
@@ -607,7 +594,7 @@ class PriceCollector:
                 "vwap": 0.0,
                 "above_vwap": False,
                 "spark": [],
-                "cvd": state.cvd,
+                "cvd": 0.0,   # no candles yet → no derivable CVD
                 "is_stale": True,
                 "last_update": last_update,
             }
@@ -633,6 +620,16 @@ class PriceCollector:
         atr_pct = compute_atr_percentile(atr, _rolling_atr_series(klines, ATR_PERIOD))
         vwap = compute_vwap(klines)
 
+        # CVD (Option C): derived from the klines' taker-buy volume — gap-proof across a
+        # reconnect. Session-anchored when CVD_SESSION_ANCHOR: sum only candles from the
+        # current §7 window's open (open_time in UTC ms); else the whole held window.
+        if CVD_SESSION_ANCHOR:
+            window_open_ms = int(current_window_open(now).timestamp() * 1000)
+            cvd_klines = [k for k in klines if k["open_time"] >= window_open_ms]
+        else:
+            cvd_klines = klines
+        cvd = compute_kline_cvd(cvd_klines)
+
         return {
             "price": current,
             "change_1h": change_1h,
@@ -641,7 +638,7 @@ class PriceCollector:
             "vwap": vwap,
             "above_vwap": current > vwap,
             "spark": build_sparkline(klines, SPARK_POINTS),
-            "cvd": state.cvd,            # EXTENSION (§5-additive)
+            "cvd": cvd,                  # EXTENSION (§5-additive): kline-derived, gap-proof
             "is_stale": is_stale,        # EXTENSION (§5-additive)
             "last_update": last_update,  # Dhaka-aware ISO
         }

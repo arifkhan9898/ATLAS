@@ -352,3 +352,27 @@ def test_current_window_name_boundary_belongs_to_later_window(hhmm, expected):
     # test_boundary_minute_belongs_to_later_window, but directly on the primitive.
     minute = int(hhmm[:2]) * 60 + int(hhmm[3:])
     assert session.current_window_name(at(minute)) == expected
+
+
+# ── current_window_open — the CVD session anchor (Option C) ───────────────────
+@pytest.mark.parametrize(
+    "hhmm, expected_open",
+    [
+        ("03:00", "00:00"),   # Dead Zone opened 00:00
+        ("10:00", "09:00"),   # Asia Momentum
+        ("18:00", "17:30"),   # London Core
+        ("23:30", "23:00"),   # NY Close
+    ],
+)
+def test_current_window_open_matches_window_start(hhmm, expected_open):
+    minute = int(hhmm[:2]) * 60 + int(hhmm[3:])
+    open_dt = session.current_window_open(at(minute))
+    assert f"{open_dt.hour:02d}:{open_dt.minute:02d}" == expected_open
+    assert open_dt.date() == at(minute).date()
+    assert open_dt.second == 0 and open_dt.microsecond == 0
+
+
+def test_current_window_open_at_exact_boundary_is_that_window():
+    # A candle opening exactly at 17:30 is in the window that STARTS there → open 17:30.
+    open_dt = session.current_window_open(at(17 * 60 + 30))
+    assert (open_dt.hour, open_dt.minute) == (17, 30)

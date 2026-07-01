@@ -251,6 +251,23 @@ def current_window_name(now: datetime) -> str:
     return _find_window(minute_of_day)[0]
 
 
+def current_window_open(now: datetime) -> datetime:
+    """Dhaka-aware datetime at which the current Session-1 window opened (CLAUDE.md §7).
+
+    The session anchor for kline-derived CVD (Option C): order flow is summed over the
+    candles from this instant to ``now``. Every §7 window starts on a 5-minute mark, so
+    a 5m candle opens exactly here and the sum has no straddling candle. Naive /
+    non-Dhaka datetimes are coerced to Dhaka first (CLAUDE.md §2); Asia/Dhaka has no
+    DST, so replacing the time-of-day preserves the fixed +06:00 offset.
+    """
+    dhaka_now = _ensure_aware_dhaka(now)
+    minute_of_day = dhaka_now.hour * 60 + dhaka_now.minute
+    _name, start_min, _end_min, _quality = _find_window(minute_of_day)
+    return dhaka_now.replace(
+        hour=start_min // 60, minute=start_min % 60, second=0, microsecond=0
+    )
+
+
 def get_day_schedule(now: datetime, is_weekend_aware: bool = True) -> list[dict]:
     """Return all 10 windows for `now`'s Dhaka day, for the dashboard timeline.
 

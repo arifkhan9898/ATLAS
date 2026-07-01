@@ -15,7 +15,7 @@ from src.collectors import prices
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
-def kline(high, low, close, open_=None, volume=0.0, open_time=0):
+def kline(high, low, close, open_=None, volume=0.0, open_time=0, taker_buy_base=None):
     """Build a normalised kline dict (open defaults to close when unspecified)."""
     return {
         "open_time": open_time,
@@ -24,6 +24,7 @@ def kline(high, low, close, open_=None, volume=0.0, open_time=0):
         "low": low,
         "close": close,
         "volume": volume,
+        "taker_buy_base": taker_buy_base,
         "closed": True,
     }
 
@@ -262,8 +263,10 @@ class _FakeClient:
         raise AssertionError(f"unexpected url in test: {url}")
 
 
-# One well-formed REST kline row: [open_time, open, high, low, close, volume, ...].
-_REST_ROW = [0, "100.0", "102.0", "99.0", "101.0", "12.5"]
+# One well-formed REST kline row — the real Binance 12-field shape:
+# [open_time, open, high, low, close, volume, close_time, quote_vol, num_trades,
+#  taker_buy_base (idx 9 → CVD), taker_buy_quote, ignore].
+_REST_ROW = [0, "100.0", "102.0", "99.0", "101.0", "12.5", 0, "1250.0", 100, "7.5", "750.0", "0"]
 
 
 def test_rest_klines_urls_mirror_is_primary():
@@ -317,83 +320,92 @@ def test_seed_symbol_raises_when_every_host_fails():
     assert len(state.klines) == 0               # window left empty → repair loop will retry
 
 
-# ── _maybe_roll_session_cvd — session-anchored CVD reset (Option A) ───────────
-def test_maybe_roll_session_cvd_resets_only_on_window_change():
+# ── compute_kline_cvd — taker-buy-volume CVD (Option C, §2 sign convention) ───
+def test_compute_kline_cvd_sign_and_sum():
+    # taker_buy > half volume → net aggressive BUYING → positive; the reverse → negative.
+    buy_heavy = kline(1, 1, 1, volume=10.0, taker_buy_base=8.0)    # 2*8-10 = +6
+    sell_heavy = kline(1, 1, 1, volume=10.0, taker_buy_base=2.0)   # 2*2-10 = -6
+    balanced = kline(1, 1, 1, volume=10.0, taker_buy_base=5.0)     # 2*5-10 =  0
+    assert prices.compute_kline_cvd([buy_heavy]) == pytest.approx(6.0)
+    assert prices.compute_kline_cvd([sell_heavy]) == pytest.approx(-6.0)
+    assert prices.compute_kline_cvd([balanced]) == pytest.approx(0.0)
+    assert prices.compute_kline_cvd([buy_heavy, sell_heavy, balanced]) == pytest.approx(0.0)
+
+
+def test_compute_kline_cvd_skips_missing_taker_buy():
+    # A malformed candle (no taker_buy_base) contributes 0 and never crashes.
+    good = kline(1, 1, 1, volume=10.0, taker_buy_base=7.0)         # +4
+    bad = kline(1, 1, 1, volume=10.0)                              # taker_buy_base=None
+    assert prices.compute_kline_cvd([good, bad]) == pytest.approx(4.0)
+    assert prices.compute_kline_cvd([]) == 0.0
+
+
+def test_snapshot_cvd_is_kline_derived_and_session_anchored(monkeypatch):
+    # snapshot() sums taker-buy CVD over ONLY the candles since the current §7 window
+    # opened — session-anchored, and a pure function of the klines.
+    from collections import deque
     from datetime import datetime
 
-    c = prices.PriceCollector()  # BTC + PAXG
-    for st in c._assets.values():
-        st.cvd = 42.0
+    from src.engine.session import current_window_open
 
-    # First observation records the window but resets nothing (CVD already meaningful).
-    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 0))  # Asia Momentum
-    assert c._session_key == "Asia Momentum"
-    assert all(st.cvd == 42.0 for st in c._assets.values())
+    now = datetime(2026, 6, 24, 18, 0)                 # naive → Dhaka; London Core (17:30)
+    monkeypatch.setattr(prices, "_now_dhaka", lambda: now)
+    win_open_ms = int(current_window_open(now).timestamp() * 1000)
 
-    # Same window → no reset.
-    for st in c._assets.values():
-        st.cvd = 7.0
-    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 30))  # still Asia Momentum
-    assert c._session_key == "Asia Momentum"
-    assert all(st.cvd == 7.0 for st in c._assets.values())
+    c = prices.PriceCollector(symbols=[settings.BTC_SYMBOL])
+    st = c._assets[settings.BTC_SYMBOL]
+    st.klines = deque([
+        kline(1, 1, 1, volume=10.0, taker_buy_base=9.0, open_time=win_open_ms - 5 * 60_000),  # +8 EXCLUDED (prev window)
+        kline(1, 1, 1, volume=10.0, taker_buy_base=8.0, open_time=win_open_ms),               # +6 included (boundary candle)
+        kline(1, 1, 1, volume=10.0, taker_buy_base=1.0, open_time=win_open_ms + 5 * 60_000),  # -8 included
+    ], maxlen=288)
+    st.last_price = 1.0
 
-    # Crossing into the next window → EVERY symbol's CVD zeroes together.
-    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 12, 0))  # Asia Close
-    assert c._session_key == "Asia Close"
-    assert all(st.cvd == 0.0 for st in c._assets.values())
+    # Only the two in-window candles count: +6 + (-8) = -2 (the pre-window +8 excluded).
+    assert c.snapshot(settings.BTC_SYMBOL)["cvd"] == pytest.approx(-2.0)
 
 
-def test_maybe_roll_session_cvd_noop_when_anchor_disabled(monkeypatch):
+def test_snapshot_cvd_is_gap_proof_pure_function_of_klines(monkeypatch):
+    # CVD depends ONLY on the held klines (no stream/accumulator), so re-seeding the
+    # same window of candles on reconnect reconstructs the identical CVD — trades
+    # missed during a WS outage are recovered from the re-seeded candles (#6 gone).
+    from collections import deque
+    from datetime import datetime
+
+    from src.engine.session import current_window_open
+
+    now = datetime(2026, 6, 24, 18, 0)
+    monkeypatch.setattr(prices, "_now_dhaka", lambda: now)
+    win_open_ms = int(current_window_open(now).timestamp() * 1000)
+    bars = [
+        kline(1, 1, 1, volume=10.0, taker_buy_base=7.0, open_time=win_open_ms),                # +4
+        kline(1, 1, 1, volume=10.0, taker_buy_base=6.0, open_time=win_open_ms + 5 * 60_000),   # +2
+    ]
+    c = prices.PriceCollector(symbols=[settings.BTC_SYMBOL])
+    st = c._assets[settings.BTC_SYMBOL]
+    st.klines = deque(bars, maxlen=288)
+    st.last_price = 1.0
+    first = c.snapshot(settings.BTC_SYMBOL)["cvd"]
+
+    st.klines = deque(list(bars), maxlen=288)          # simulate a reconnect re-seed
+    assert c.snapshot(settings.BTC_SYMBOL)["cvd"] == pytest.approx(first) == pytest.approx(6.0)
+
+
+def test_snapshot_cvd_anchor_off_sums_whole_window(monkeypatch):
+    from collections import deque
     from datetime import datetime
 
     monkeypatch.setattr(prices, "CVD_SESSION_ANCHOR", False)
-    c = prices.PriceCollector()
-    for st in c._assets.values():
-        st.cvd = 5.0
-    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 0))
-    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 12, 0))  # would cross a boundary
-    assert c._session_key is None                            # never tracked
-    assert all(st.cvd == 5.0 for st in c._assets.values())   # legacy accumulate-forever
-
-
-def test_post_reset_small_cvd_is_floor_gated_for_paxg_not_btc():
-    """Integration: post-reset thin CVD stays below PAXG's floor → vote suppressed.
-
-    Chains the real path — collector session-roll (zeroes CVD) → _on_trade →
-    snapshot() → brain.compute_asset_bias — to pin the boundary transient: right
-    after a window roll, a thin trade leaves |cvd| under PAXG's 1.0 floor, so gold
-    casts NO order-flow vote (its freshly-reset sign cannot flip the bias at the
-    boundary). BTC's floor is 0, so the same tiny CVD still votes — the documented
-    asymmetry.
-    """
-    from datetime import datetime
-
-    from src.engine import brain
-
-    c = prices.PriceCollector()  # BTC + PAXG
-    for st in c._assets.values():
-        st.cvd = 100.0
-    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 10, 0))  # records "Asia Momentum"
-    c._maybe_roll_session_cvd(datetime(2026, 6, 24, 12, 0))  # rolls → both CVDs zeroed
-    assert all(st.cvd == 0.0 for st in c._assets.values())
-
-    # One thin post-reset buy (m=False → +qty) per symbol: net |cvd| = 0.4, which
-    # is below PAXG's 1.0 floor and above BTC's 0.0 floor.
-    for st in c._assets.values():
-        c._on_trade(st, {"p": "100.4", "q": "0.4", "m": False})
-    # snapshot() is intentionally klines-unseeded — only the CVD/floor interaction
-    # is under test, so the other bias signals are flat by construction.
-    assert c.snapshot(settings.XAU_SYMBOL)["cvd"] == pytest.approx(0.4)
-    assert c.snapshot(settings.BTC_SYMBOL)["cvd"] == pytest.approx(0.4)
-
-    paxg_bias = brain.compute_asset_bias(
-        c.snapshot(settings.XAU_SYMBOL), symbol=settings.XAU_SYMBOL
-    )
-    assert "order flow" not in paxg_bias["reason"]   # gold gated right at the boundary
-    btc_bias = brain.compute_asset_bias(
-        c.snapshot(settings.BTC_SYMBOL), symbol=settings.BTC_SYMBOL
-    )
-    assert "order flow" in btc_bias["reason"]         # BTC (floor 0) still votes
+    monkeypatch.setattr(prices, "_now_dhaka", lambda: datetime(2026, 6, 24, 18, 0))
+    c = prices.PriceCollector(symbols=[settings.BTC_SYMBOL])
+    st = c._assets[settings.BTC_SYMBOL]
+    st.klines = deque([
+        kline(1, 1, 1, volume=10.0, taker_buy_base=8.0, open_time=1),   # +6 (old candle)
+        kline(1, 1, 1, volume=10.0, taker_buy_base=7.0, open_time=2),   # +4
+    ], maxlen=288)
+    st.last_price = 1.0
+    # Anchor off → the WHOLE held window counts, regardless of session boundary.
+    assert c.snapshot(settings.BTC_SYMBOL)["cvd"] == pytest.approx(10.0)
 
 
 # ── change_24h uses a fixed 24h offset (fix: gold's 48h deque ≠ 48h change) ───
