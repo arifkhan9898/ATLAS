@@ -223,6 +223,48 @@ NEWS_FETCH_TIMEOUT = 10            # httpx GET timeout per feed (seconds)
 DEDUP_SIMILARITY_THRESHOLD = 0.6   # Jaccard token-set >= this → same story (one alert)
 SOURCE_CREDIBILITY_DOCK = 0.8      # source_weight < this docks the keyword score one notch
 
+# ── Breaking-news NOISE-REDUCTION gates (quality filter on the keyword scorer) ─
+# The keyword scorer alone over-fires: routine market commentary that merely mentions
+# "CPI"/"rate hike"/"war" flooded the alert stream (~15/day, mostly off-target). These
+# gates (word-boundary matched, case-insensitive) demote such headlines BELOW the alert
+# threshold without dropping genuine US-macro / geopolitical events.
+#
+# 1) COMMENTARY: a headline discussing "bets"/"expectations" about an event, or a
+#    market-wrap ("set for", "despite ... war"), is anticipation/opinion, NOT the event.
+NEWS_COMMENTARY_QUALIFIERS: tuple[str, ...] = (
+    "bet", "bets", "wagers", "expectation", "expectations", "expected", "jitters",
+    "odds", "forecast", "outlook", "ahead of", "poised", "on track", "set for",
+    "priced in", "speculation", "anticipation", "await", "awaits", "preview",
+    "eyes", "despite", "ramp up",
+)
+# 2) US-relevance markers. The geo-sensitive macro keywords below earn Tier 1 ONLY when
+#    the headline is US-relevant — otherwise European/Asian macro (French/German/Italian
+#    CPI, ECB, Polish zloty, BOJ) floods the feed. ATLAS is US-macro focused (§8).
+NEWS_US_TOKENS: tuple[str, ...] = (
+    "us", "u.s", "united states", "america", "american", "fed", "federal reserve",
+    "fomc", "powell", "treasury", "dollar", "greenback", "dxy", "nfp", "pce", "jobless",
+)
+# Tier-1 keywords that are AMBIGUOUS-geo macro → require a US token to stay Tier 1
+# (they could be ECB / foreign). Inherently-US keywords (fomc, fed funds rate,
+# federal funds rate) are NOT listed — they are US by definition and always alert;
+# and war / attack / hack / etf / invasion / exploit are GLOBAL — never gated here.
+# A headline is only demoted when ALL its Tier-1 hits fall in this set (so a mix with
+# an inherently-US or global keyword is never gated).
+NEWS_GEO_SENSITIVE_TIER1: frozenset[str] = frozenset({
+    "cpi", "pce", "gdp advance", "rate decision", "interest rate decision",
+    "rate cut", "rate hike", "rate cuts", "rate hikes", "cut rates", "cuts rates",
+    "hike rates", "hikes rates", "raises rates", "lowers rates",
+    "nfp", "non-farm", "nonfarm",
+})
+# 3) Dovish/negation tokens: near a HAWKISH theme these VOID the directional read
+#    ("rate hike bets VANISH", "hike jitters EASE") → direction returns Mixed rather
+#    than a false bearish call. Only applied to the hawkish themes (see scorer.py).
+NEWS_DIRECTION_NEGATORS: tuple[str, ...] = (
+    "vanish", "vanishes", "fade", "fades", "ease", "eases", "easing", "delay",
+    "delayed", "cool", "cools", "cooling", "fall", "falls", "falling", "slow",
+    "slows", "offset", "priced in", "unchanged", "no change", "hold", "holds",
+)
+
 # Stopwords dropped during normalisation before dedup token-similarity. Kept SMALL
 # by design — they only shape dedup, never keyword tiering (which runs on raw text).
 NEWS_STOPWORDS: frozenset[str] = frozenset({
