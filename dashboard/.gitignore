@@ -1,6 +1,8 @@
 # ATLAS dashboard (Session 8) — Node / Vite build artifacts
 node_modules/
-dist/
+# dist/ IS committed (Session 9): the EC2 deploy is a plain `git clone` with no
+# Node on the server — api.py serves dashboard/dist via StaticFiles. Rebuild
+# locally (npm run build) and commit when the dashboard changes.
 *.local
 .vite/
 npm-debug.log*

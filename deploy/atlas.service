@@ -1,0 +1,49 @@
+# ATLAS — systemd unit (Session 9, CLAUDE.md §10).
+# Install (see deploy/README_AWS.md for the full runbook):
+#   sudo cp deploy/atlas.service /etc/systemd/system/atlas.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now atlas
+# Logs:  journalctl -u atlas -f
+#
+# Paths below assume the repo lives at /home/ubuntu/atlas with a venv at
+# /home/ubuntu/atlas/venv — edit User/WorkingDirectory/ExecStart if yours differ.
+
+[Unit]
+Description=ATLAS trading intelligence service (advisory only — never executes trades)
+# Wait for actual network reachability, not just the stack coming up — startup
+# immediately seeds Binance klines + fetches the calendar feed.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/atlas
+
+# Secrets are NOT loaded here. python-dotenv reads .env from the project root
+# (config/settings.py) and correctly strips inline "# comments". systemd's
+# EnvironmentFile= does NOT strip them — using it would corrupt values like
+# TELEGRAM_CHAT_ID (the invariant-#8 "75-character" artifact). Keep .env to dotenv.
+
+# Session 9 bind override: listen on all interfaces so the security-group
+# port-8000 inbound rule actually reaches uvicorn. Local dev stays 127.0.0.1.
+Environment=ATLAS_API_HOST=0.0.0.0
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/home/ubuntu/atlas/venv/bin/python -m src.main
+
+# 24/7 operation: always restart (crash, OOM, unhandled error), with a short
+# breather so a hard-failing boot doesn't hot-loop against Binance/feeds.
+Restart=always
+RestartSec=5
+
+# Give the api.py lifespan time to cancel tasks, stop the scheduler, and close
+# the Binance WS cleanly on stop/restart (SIGTERM → graceful shutdown path).
+TimeoutStopSec=30
+
+# Basic hardening — the service only needs to write under the repo (data/).
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
