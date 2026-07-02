@@ -202,7 +202,7 @@ All in [config/settings.py](config/settings.py) unless noted.
 | US10Y / FRED | — | **NOT fetched** (schema/env only) | see §8 |
 
 **The 10 RSS feeds** ([settings.py:189-220](config/settings.py#L189)), each `(name, url, credibility_weight)`:
-CNBC (0.95), CNBC-Econ (0.95), MarketWatch (0.9), Reuters via reutersbest.com (0.9), Investing.com (0.9), Federal Reserve (0.95), ForexLive→investinglive.com (0.9), FXStreet (0.9), CoinDesk (0.85), Cointelegraph (0.75). (Cointelegraph's 0.75 < `SOURCE_CREDIBILITY_DOCK` 0.8 → its scores are docked one notch.)
+CNBC (0.95), CNBC-Econ (0.95), MarketWatch (0.9), Reuters via reutersbest.com (0.9), Investing.com (0.9), Federal Reserve (0.95), ForexLive→investinglive.com (0.9), Investing-Comm — Investing.com commodities desk (0.9; replaced FXStreet 2026-07-02, which 403-blocks datacenter IPs and sat permanently down on EC2), CoinDesk (0.85), Cointelegraph (0.75). (Cointelegraph's 0.75 < `SOURCE_CREDIBILITY_DOCK` 0.8 → its scores are docked one notch.)
 
 CoinDesk and ForexLive are only 2 of the 10.
 

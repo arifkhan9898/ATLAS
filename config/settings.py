@@ -269,10 +269,14 @@ NEWS_FEEDS: list[tuple[str, str, float]] = [
     # ForexLive rebranded to investinglive.com; point at the canonical domain
     # directly rather than relying on the legacy forexlive.com 301 redirect.
     ("ForexLive",   "https://investinglive.com/feed/news", 0.9),
-    # FXStreet — fast forex + COMMODITIES desk. Fills the macro-data-reaction gap and
-    # is the best free XAU/gold coverage available (no public Kitco RSS remains), so
-    # it doubles as the precious-metals eyes the system otherwise lacks (CLAUDE.md §8).
-    ("FXStreet",    "https://www.fxstreet.com/rss/news", 0.9),
+    # Investing.com COMMODITIES desk — the precious-metals eyes (gold/silver levels,
+    # oil, and the geopolitics driving them; CLAUDE.md §8). Replaced FXStreet
+    # 2026-07-02: fxstreet.com 403-blocks AWS/datacenter IPs regardless of UA, so it
+    # sat permanently "down" on the EC2 deploy — a perpetual degraded reading that
+    # would train the trader to ignore the health signal. Same host as the Investing
+    # wire above (proven reachable from EC2 with ATLAS's UA); general↔commodities
+    # same-story overlap is absorbed by the Jaccard dedup.
+    ("Investing-Comm", "https://www.investing.com/rss/news_11.rss", 0.9),
     # ── Crypto ──
     ("CoinDesk",    "https://www.coindesk.com/arc/outboundfeeds/rss/", 0.85),
     ("Cointelegraph", "https://cointelegraph.com/rss", 0.75),                                                      # crypto breadth (0.75 < dock 0.8 → docks)

@@ -78,9 +78,12 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
      scrape** — do not describe it as scraping.
    - RSS monitor = **10 feeds, not 2.** CoinDesk + ForexLive are only two of them;
      the full set (CNBC, CNBC-Econ, MarketWatch, Reuters, Investing, Fed, ForexLive,
-     FXStreet, CoinDesk, Cointelegraph) is at
-     [config/settings.py:189-220](config/settings.py#L189-L220). ⚠️ DRIFTED wording:
+     Investing-Comm, CoinDesk, Cointelegraph) is in `NEWS_FEEDS`
+     ([config/settings.py](config/settings.py)). ⚠️ DRIFTED wording:
      any spec that names only "CoinDesk, ForexLive" understates live coverage.
+     (2026-07-02: FXStreet → Investing-Comm — fxstreet.com 403-blocks datacenter
+     IPs, so it was permanently down on the EC2 deploy; the Investing commodities
+     desk keeps the gold/precious-metals coverage.)
    - Session clock: [src/engine/session.py](src/engine/session.py). Binance WS
      collector: [src/collectors/prices.py](src/collectors/prices.py). All four feed
      `build_atlas_state` ([src/engine/brain.py:502](src/engine/brain.py#L502)).
@@ -300,7 +303,7 @@ ELSE                                → CAUTIOUS
 | Klines (ATR/VWAP) | Binance WS (`kline_5m`) | websocket | per bar |
 | Economic calendar | faireconomy weekly JSON (Forex Factory data) | httpx fetch | 30 min |
 | Calendar fallback | `config/events_2026.py` | hardcoded | static |
-| Breaking news | 10 RSS feeds: CNBC, CNBC-Econ, MarketWatch, Reuters, Investing, Fed, ForexLive, FXStreet, CoinDesk, Cointelegraph | poll | 2 min |
+| Breaking news | 10 RSS feeds: CNBC, CNBC-Econ, MarketWatch, Reuters, Investing, Fed, ForexLive, Investing-Comm (commodities/gold), CoinDesk, Cointelegraph | poll | 2 min |
 | DXY (optional) | Yahoo Finance `DX-Y.NYB` | httpx | 5 min |
 | US10Y (optional) | FRED API (`DGS10`) | httpx | 15 min |
 
