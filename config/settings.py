@@ -337,6 +337,11 @@ ALERT_LOG_MAX_BYTES = 5 * 1024 * 1024   # audit P4: rotate the JSONL past this (
                                         # ".1" backup and a fresh file starts, so disk is
                                         # bounded to ~2× this and reads stay bounded too.
 
+# Audit A6/LC5: persist the Type-B pre-event dedup across restarts (so a restart
+# mid-warning-window doesn't re-send) and prune past-dated ids on load (so the store
+# never grows unbounded). {event_id: event_datetime_iso}. Under data/ (gitignored).
+SENT_PRE_EVENTS_PATH = str(_PROJECT_ROOT / "data" / "sent_pre_events.json")
+
 # ── Manual STANDDOWN kill-switch (audit AD6-4) ───────────────────────────────
 # The ONLY operator control: create this sentinel file to force the stance to
 # STANDDOWN (a gut call, a headline the RSS set missed, a broker outage); delete it

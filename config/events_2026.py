@@ -80,7 +80,9 @@ EVENTS_2026: list[dict] = [
     _event("PCE", "US Core PCE Price Index (May)", "2026-06-26T18:30:00+06:00", 1, "bearish", "bullish"),
 
     # ── July ──
-    _event("NFP", "US Non-Farm Payrolls (Jun)", "2026-07-03T18:30:00+06:00", 1, "bearish", "mixed"),
+    # Audit L1: the Jun jobs report moves to Thu 07-02 — Fri 07-03 is the OBSERVED
+    # Independence Day holiday (07-04 is a Saturday), so BLS releases a day early.
+    _event("NFP", "US Non-Farm Payrolls (Jun)", "2026-07-02T18:30:00+06:00", 1, "bearish", "mixed"),
     _event("PPI", "US Producer Price Index (Jun)", "2026-07-13T18:30:00+06:00", 2, "bearish", "bullish"),
     _event("CPI", "US CPI Inflation Data (Jun)", "2026-07-14T18:30:00+06:00", 1, "bearish", "bullish"),
     _event("FOMC", "FOMC Rate Decision (Jul 28-29 meeting)", "2026-07-30T00:00:00+06:00", 1, "bearish", "bearish"),

@@ -23,6 +23,13 @@ export default function ConnectionStatus({ status, isStale, secondsSinceUpdate }
     color = C.amber;
     label = `RECONNECTING… last update ${secs}s ago`;
     pulse = true;
+  } else if (status === "live" && secondsSinceUpdate == null) {
+    // Audit D4.3: the socket is open but NO first frame has landed yet — that is
+    // "connecting", not "LIVE · updated —s ago". Keeps the pill honest + consistent
+    // with the body's "waiting for the first state" screen.
+    color = C.muted;
+    label = "Connecting… waiting for the first state";
+    dotSolid = false;
   } else if (status === "live" && isStale) {
     color = C.amber;
     label = `STALE · no update in ${secs}s — data may be out of date`;

@@ -82,6 +82,8 @@ from src.outputs.telegram import (
     check_and_send_pre_event,
     check_and_send_stance_change,
     check_telegram_config_loud,
+    load_sent_pre_event_ids,
+    maybe_send_catchup_brief,
     schedule_morning_brief,
 )
 
@@ -482,6 +484,49 @@ def clamp_stance_for_xau_only(
     return state
 
 
+def clamp_stance_for_medium_news(state: dict) -> dict:
+    """Cap AGGRESSIVE when the news-risk gauge already reads MEDIUM (audit L3).
+
+    A Tier-1 at 91–240 min publishes ``news_risk_level="MEDIUM"`` (an elevated gauge
+    shown to the trader) while ``decide_stance`` — which floors only at 30/90 min —
+    still allowed AGGRESSIVE. That is the displayed-risk vs stance inconsistency L3
+    flags. Aligning them: a MEDIUM news gauge caps the stance at CAUTIOUS (never size
+    UP with a Tier-1 inside 4h). Escalate-only. (MEDIUM only ever comes from a Tier-1
+    or the C2 exhaustion bump, both of which warrant caution.)
+    """
+    if state.get("news_risk_level") == "MEDIUM" and state.get("stance") == "AGGRESSIVE":
+        _raise_stance_floor(
+            state, "CAUTIOUS",
+            "Tier-1 news within the session (risk MEDIUM) — reduce size, don't size up",
+        )
+    return state
+
+
+def annotate_stance_divergence(state: dict, bias_strong: int) -> dict:
+    """Flag a DIVERGENT dual-strong AGGRESSIVE in the reason string (audit L5).
+
+    Rule 6 fires on ``max(strength) > BIAS_STRONG`` with no directional-agreement
+    check, so BTC-bullish + XAU-bearish (both strong) reads "BTC & XAU biases strong"
+    — which can be misread as mutual confirmation when the legs actually OPPOSE (§8
+    exploits that divergence, but the wording shouldn't imply agreement). This appends
+    an honest note; it never changes the stance. Pure — brain.py stays untouched.
+    """
+    if state.get("stance") != "AGGRESSIVE":
+        return state
+    btc_s = state.get("btc_bias_strength", 0)
+    xau_s = state.get("xau_bias_strength", 0)
+    if (
+        btc_s > bias_strong
+        and xau_s > bias_strong
+        and {state.get("btc_bias"), state.get("xau_bias")} == {"BULLISH", "BEARISH"}
+    ):
+        state["stance_reason"] += (
+            " — note: BTC & XAU biases DIVERGE (opposite directions), not mutual "
+            "confirmation"
+        )
+    return state
+
+
 def clamp_stance_for_surprise(state: dict, reactions: list[dict]) -> dict:
     """A released Tier-1 SHOCK surprise must not sit beside an AGGRESSIVE stance.
 
@@ -746,6 +791,11 @@ def _build_current_state(app: FastAPI) -> dict:
         BIAS_STRONG,
     )
 
+    # ── L3: align the stance with the MEDIUM news gauge (no AGGRESSIVE with a Tier-1
+    #        inside ~4h). L5: annotate a divergent dual-strong AGGRESSIVE honestly. ──
+    state = clamp_stance_for_medium_news(state)
+    state = annotate_stance_divergence(state, BIAS_STRONG)
+
     # ── AD6-4: operator kill-switch — the sentinel file forces STANDDOWN (read live,
     #        toggles with no restart). Applied LAST so it can override any verdict. ──
     state = clamp_stance_for_override(state, _force_standdown_active())
@@ -884,7 +934,9 @@ async def lifespan(app: FastAPI):
     app.state.started_at = _now_dhaka()
     app.state.background_tasks = []
     app.state.scheduler = None
-    app.state.sent_pre_event_ids = set()   # §9 Type B dedup — warn each Tier-1 event once
+    # §9 Type B dedup — warn each Tier-1 once. A6/LC5: seeded from the PERSISTED store
+    # (past ids pruned), so a restart mid-warning-window doesn't re-send a warning.
+    app.state.sent_pre_event_ids = load_sent_pre_event_ids(_now_dhaka())
     app.state.last_stance = None           # LC1: last stance pushed (None = don't alert yet)
 
     # Quiet the benign Windows Proactor reset spam (page reloads / StrictMode churn)
@@ -942,6 +994,11 @@ async def lifespan(app: FastAPI):
         scheduler.start()
         app.state.scheduler = scheduler
         logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")
+
+        # ── A5: catch-up — if we booted AFTER 06:00 and no brief went out today
+        #       (host was asleep past the misfire grace), send it now. Failure-isolated. ──
+        with contextlib.suppress(Exception):
+            await maybe_send_catchup_brief(app.state.collector)
 
         # ── 8. Remaining background loops (handles stored for clean shutdown). ──
         app.state.background_tasks.append(

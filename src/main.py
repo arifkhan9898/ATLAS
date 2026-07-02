@@ -22,6 +22,7 @@ import logging
 import sys
 
 from config.settings import API_HOST, API_PORT
+from src.logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
 
@@ -36,13 +37,8 @@ def main() -> None:
         except (AttributeError, ValueError):
             pass
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s - %(message)s",
-    )
-    # httpx logs each request URL at INFO; the Telegram URL embeds the bot token, so
-    # quiet httpx to keep the secret out of logs (mirrors telegram.py / news.py).
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # S3: one call sets up logging AND quiets the token-leaking httpx logger.
+    configure_logging(logging.INFO)
 
     logger.info("ATLAS service starting on http://%s:%d", API_HOST, API_PORT)
 

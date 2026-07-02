@@ -28,10 +28,13 @@ python-telegram-bot==22.3
 APScheduler==3.11.0
 
 # ── Config / environment ──
-python-dotenv==1.0.1
+python-dotenv==1.2.2       # audit A9: bumped 1.0.1→1.2.2 (past CVE-2026-28684, the
+                           # set_key/unset_key symlink issue — not exploitable here, we
+                           # only load_dotenv, but cheap parity + verified against pytest)
 
 # ── Timezone data (bundled — Windows-safe, no system tzdata needed) ──
 pytz==2024.2
 
-# ── Testing (dev) ──
-pytest==8.3.4
+# ── Dev/test tooling lives in requirements-dev.txt (audit A8) ──
+# A production install (this file) must NOT pull pytest + its CVEs. Run the suite with:
+#   python -m pip install -r requirements-dev.txt

@@ -26,8 +26,10 @@ Run the live send + scheduler demo with:  python -m src.outputs.telegram
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+from pathlib import Path
 from datetime import datetime, timedelta
 
 import pytz
@@ -47,6 +49,7 @@ from config.settings import (
     MORNING_BRIEF_MINUTE,
     POST_EVENT_BLACKOUT_MINUTES,
     PRE_EVENT_WARNING_MINUTES,
+    SENT_PRE_EVENTS_PATH,
     STANDDOWN_MINUTES,
     TELEGRAM_API_BASE,
     TELEGRAM_TIMEOUT,
@@ -55,7 +58,7 @@ from config.settings import (
 )
 from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
-from src.outputs.alert_log import record_alert
+from src.outputs.alert_log import read_alerts, record_alert
 from src.outputs.discord import send_discord_message
 
 logger = logging.getLogger(__name__)
@@ -584,6 +587,53 @@ async def generate_and_send_brief(collector) -> bool:
 # ═════════════════════════════════════════════════════════════════════════════
 # Pre-Event Warning (§9 Type B) — fires once ~45 min before a Tier-1 event
 # ═════════════════════════════════════════════════════════════════════════════
+def load_sent_pre_event_ids(now: datetime | None = None) -> set:
+    """Load the persisted warned pre-event ids as a SET, pruning past events (A6/LC5).
+
+    Persistence is ``{event_id: event_datetime_iso}``; on load we keep only ids whose
+    event is still future/current (past ones are useless — get_next_tier1_event won't
+    return them — so pruning bounds the store). Returns an empty set on any error or a
+    missing file (never raises). The rebuild loop keeps this set in memory and
+    ``check_and_send_pre_event`` persists each new warn, so a restart mid-window no
+    longer re-sends a warning it already delivered.
+    """
+    if now is None:
+        now = _dhaka_now()
+    try:
+        path = Path(SENT_PRE_EVENTS_PATH)
+        if not path.exists():
+            return set()
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        kept = set()
+        for event_id, dt_iso in raw.items():
+            try:
+                if _parse_dhaka(dt_iso) >= now:   # still ahead → keep; past → prune
+                    kept.add(event_id)
+            except (ValueError, TypeError):
+                continue
+        return kept
+    except Exception as exc:  # noqa: BLE001 — a load failure must never break startup
+        logger.warning("pre-event store: load failed (%r) — starting empty", exc)
+        return set()
+
+
+def _persist_pre_event_sent(event_id: str, event_dt_iso: str) -> None:
+    """Append one warned (event_id → event datetime) to the persist file. NEVER raises."""
+    try:
+        path = Path(SENT_PRE_EVENTS_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store: dict = {}
+        if path.exists():
+            try:
+                store = json.loads(path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                store = {}
+        store[event_id] = event_dt_iso
+        path.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 — persistence must never break a send
+        logger.warning("pre-event store: save failed (%r) — ignored", exc)
+
+
 def should_send_pre_event(minutes, event_id, sent_ids) -> bool:
     """True when a Tier-1 event is inside the [0, PRE_EVENT_WARNING_MINUTES] window and
     hasn't been warned yet (deduped by event_id — the warning fires exactly once)."""
@@ -645,6 +695,8 @@ async def check_and_send_pre_event(sent_ids: set) -> bool:
     tg_ok = await send_telegram_message(html_escape(text), label="Pre-Event Warning")
     dc_ok = await send_discord_message(text)
     sent_ids.add(event_id)
+    # A6/LC5: persist the warn so a restart in-window doesn't re-send it.
+    _persist_pre_event_sent(event_id, event.get("datetime_dhaka", ""))
     record_alert({
         "type": "PRE_EVENT",
         "delivered": tg_ok or dc_ok,
@@ -730,6 +782,46 @@ async def check_and_send_stance_change(
     if should_push_stance_change(last_stance, new_stance):
         await send_stance_change_alert(last_stance, new_stance, state)
     return new_stance
+
+
+def brief_delivered_today(now: datetime) -> bool:
+    """True if a Morning Brief was DELIVERED on ``now``'s Dhaka calendar day (A5).
+
+    Reads the persistent alert log (Dhaka-stamped) for a delivered MORNING_BRIEF today.
+    Failure-isolated — on any read error returns False (better a possible duplicate
+    catch-up brief than a silently-missed one).
+    """
+    today = now.date()
+    try:
+        for rec in read_alerts():
+            if rec.get("type") != "MORNING_BRIEF" or not rec.get("delivered"):
+                continue
+            try:
+                if _parse_dhaka(rec["ts"]).date() == today:
+                    return True
+            except (KeyError, ValueError, TypeError):
+                continue
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("brief catch-up: log read failed (%r)", exc)
+    return False
+
+
+async def maybe_send_catchup_brief(collector) -> bool:
+    """Send the day's brief on startup if it's past 06:00 and none went out yet (A5).
+
+    Closes the misfire-grace gap: a host asleep/down through 06:00 that wakes after the
+    1h grace would otherwise silently skip the day's brief. If it is already past the
+    06:00 target today and no delivered MORNING_BRIEF is on record for today, send one
+    now. Never raises (generate_and_send_brief is failure-isolated).
+    """
+    now = _dhaka_now()
+    target_minute = MORNING_BRIEF_HOUR * 60 + MORNING_BRIEF_MINUTE
+    if now.hour * 60 + now.minute < target_minute:
+        return False                       # 06:00 hasn't happened yet today
+    if brief_delivered_today(now):
+        return False                       # already sent — the cron handled it
+    logger.info("brief catch-up: no 06:00 brief on record for today — sending now.")
+    return await generate_and_send_brief(collector)
 
 
 def schedule_morning_brief(collector, scheduler=None):
@@ -832,13 +924,9 @@ if __name__ == "__main__":  # pragma: no cover
         except (AttributeError, ValueError):
             pass
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(name)s - %(message)s",
-    )
-    # httpx logs each request URL at INFO — and the Telegram URL embeds the bot
-    # token (/bot<TOKEN>/sendMessage). Quiet httpx so the secret never hits logs.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # S3: one shared call — sets up logging AND quiets the token-leaking httpx logger.
+    from src.logging_config import configure_logging
+    configure_logging(logging.INFO)
     try:
         asyncio.run(_demo())
     except KeyboardInterrupt:

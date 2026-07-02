@@ -29,7 +29,10 @@ _SAFE_FLOORS = {
     "httpx": (0, 28, 0),
     "uvicorn": (0, 34, 0),
     "python-telegram-bot": (22, 0, 0),
+    "python-dotenv": (1, 2, 2),       # audit A9: CVE-2026-28684 fixed
 }
+
+_REQS_DEV = _REQS.with_name("requirements-dev.txt")
 
 
 def _parse_requirements() -> dict:
@@ -60,3 +63,18 @@ def test_starlette_is_explicitly_pinned():
     # The CVE carrier is transitive; pin it directly so a fresh resolve can't pick an
     # old starlette even if fastapi's range would otherwise allow it.
     assert "starlette" in _parse_requirements(), "starlette must be explicitly pinned"
+
+
+# ── A8: test tooling is split OUT of the production install ────────────────────
+def test_pytest_not_in_production_requirements():
+    # A production `pip install -r requirements.txt` must not pull pytest + its CVEs.
+    assert "pytest" not in _parse_requirements(), (
+        "pytest belongs in requirements-dev.txt, not requirements.txt (audit A8)"
+    )
+
+
+def test_dev_requirements_exists_and_has_pytest():
+    assert _REQS_DEV.exists(), "requirements-dev.txt must exist (audit A8)"
+    text = _REQS_DEV.read_text(encoding="utf-8")
+    assert "pytest==" in text                     # dev tooling lives here
+    assert "-r requirements.txt" in text          # …layered on the runtime deps

@@ -103,10 +103,11 @@ def test_get_next_tier1_event_returns_soonest_with_exact_minutes():
     event, minutes = events_2026.get_next_tier1_event(fixed)
     assert event is not None
     assert event["tier"] == 1
-    # The soonest Tier-1 event after 2026-07-01 12:00 is NFP on 2026-07-03 18:30.
-    assert event["event_id"] == "NFP_2026_07_03"
+    # The soonest Tier-1 after 2026-07-01 12:00 is NFP on 2026-07-02 18:30 (audit L1:
+    # moved a day early — Fri 07-03 is the observed Independence Day holiday).
+    assert event["event_id"] == "NFP_2026_07_02"
     expected = int((datetime.fromisoformat(event["datetime_dhaka"]) - fixed).total_seconds() // 60)
-    assert minutes == expected == 3270  # 2 days + 6h30m
+    assert minutes == expected == 1830  # 1 day + 6h30m
 
 
 def test_get_next_tier1_event_naive_input_matches_aware():
