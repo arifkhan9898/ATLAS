@@ -117,7 +117,8 @@ def test_surprise_does_not_lower_standdown():
 def test_source_health_live_all_ok():
     h = build_source_health("live", False, {"CNBC": "ok", "Reuters": "ok"}, True)
     assert h == {"calendar": "live", "news_feeds_down": 0, "news_feeds_total": 2,
-                 "telegram_deliverable": True}
+                 "telegram_deliverable": True,
+                 "discord_configured": None}   # mirror-channel cell: unchecked here
 
 
 def test_source_health_flags_fallback_downs_and_undeliverable_telegram():

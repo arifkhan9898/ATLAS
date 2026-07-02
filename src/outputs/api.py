@@ -78,6 +78,7 @@ from src.collectors.prices import PriceCollector
 from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
 from src.engine.surprise import compute_event_surprise
+from src.outputs.discord import check_discord_config_loud
 from src.outputs.telegram import (
     check_and_send_pre_event,
     check_and_send_stance_change,
@@ -221,6 +222,7 @@ def assemble_health(
     state_max_age_seconds: int | None = None,
     calendar_exhausted: bool = False,
     telegram_ok: bool | None = None,
+    discord_ok: bool | None = None,
 ) -> dict:
     """Pure operational-truth snapshot consumed by GET /api/health (CLAUDE.md §11).
 
@@ -269,8 +271,10 @@ def assemble_health(
 
     # AD6-7: a known-undeliverable Telegram (invalid creds) is a real operational
     # degradation of the primary alert channel. None (unchecked, e.g. dev/test) does
-    # not degrade — only an explicit False does.
+    # not degrade — only an explicit False does. Same rule for the Discord mirror:
+    # §9 promises every alert on BOTH channels, so a dead mirror is a real loss.
     telegram_undeliverable = telegram_ok is False
+    discord_misconfigured = discord_ok is False
     degraded = (
         btc_stale
         or xau_stale
@@ -279,6 +283,7 @@ def assemble_health(
         or state_stale
         or calendar_exhausted
         or telegram_undeliverable
+        or discord_misconfigured
     )
 
     return {
@@ -295,6 +300,7 @@ def assemble_health(
         "calendar_exhausted": calendar_exhausted,
         "news_feeds": dict(news_feed_status),
         "telegram_deliverable": telegram_ok,   # AD6-7: True / False / None (unchecked)
+        "discord_configured": discord_ok,      # mirror channel, same tri-state
         "dashboard_clients": dashboard_clients,
         "now": now.isoformat(),
     }
@@ -566,6 +572,7 @@ def build_source_health(
     calendar_exhausted: bool,
     feed_status: dict,
     telegram_ok: bool | None,
+    discord_ok: bool | None = None,
 ) -> dict:
     """Per-source freshness the DASHBOARD can render (audit A1 / AD6-2 / D4.1).
 
@@ -578,6 +585,7 @@ def build_source_health(
       • ``news_feeds`` — down / total counts, so "N/M feeds down" distinguishes
                          "couldn't check" from "genuinely quiet".
       • ``telegram``   — True/False/None (None = not yet checked, e.g. dev/test).
+      • ``discord``    — same tri-state for the MIRROR channel's webhook shape.
     """
     total = len(feed_status)
     down = sum(1 for s in feed_status.values() if s == "down")
@@ -592,6 +600,7 @@ def build_source_health(
         "news_feeds_down": down,
         "news_feeds_total": total,
         "telegram_deliverable": telegram_ok,
+        "discord_configured": discord_ok,
     }
 
 
@@ -808,6 +817,7 @@ def _build_current_state(app: FastAPI) -> dict:
         calendar_exhausted=exhausted,
         feed_status=get_feed_status(),
         telegram_ok=getattr(app.state, "telegram_ok", None),
+        discord_ok=getattr(app.state, "discord_ok", None),
     )
     return state
 
@@ -962,6 +972,9 @@ async def lifespan(app: FastAPI):
         #       ERROR banner makes the otherwise-invisible silent-no-op impossible to
         #       miss. Result cached on app.state for the /api/health panel. ──
         app.state.telegram_ok = check_telegram_config_loud()
+        # Same loud shape-check for the Discord MIRROR channel (webhook URL), so a
+        # dead mirror is visible on the cockpit SOURCES row, not just in per-send logs.
+        app.state.discord_ok = check_discord_config_loud()
 
         # ── 1–2. Collector: the ONLY writer of its AssetState; start streaming. ──
         app.state.collector = PriceCollector()
@@ -1125,6 +1138,7 @@ def create_app() -> FastAPI:
             state_max_age_seconds=SERVED_STATE_MAX_AGE_SECONDS,   # C1: flag a wedged loop
             calendar_exhausted=calendar_horizon_exhausted(_now_dhaka()),  # C2
             telegram_ok=getattr(app_state, "telegram_ok", None),  # AD6-7
+            discord_ok=getattr(app_state, "discord_ok", None),    # mirror channel
         )
         return JSONResponse(content=health)
 

@@ -47,12 +47,18 @@ export default function SourceHealth({ health }) {
   const tgColor = tg === true ? OK : tg === false ? BAD : DIM;
   const tgText = tg === true ? "DELIVERABLE" : tg === false ? "UNDELIVERABLE" : "UNCHECKED";
 
+  // Mirror channel (§9: every alert goes to BOTH) — webhook shape checked at startup.
+  const dc = health.discord_configured;
+  const dcColor = dc === true ? OK : dc === false ? BAD : DIM;
+  const dcText = dc === true ? "CONFIGURED" : dc === false ? "MISCONFIGURED" : "UNCHECKED";
+
   return (
     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
       <span style={{ fontSize: 8, color: C.dim, letterSpacing: 2, fontFamily: "monospace" }}>SOURCES</span>
       <Chip label="CALENDAR" value={calText} color={calColor} />
       <Chip label="NEWS" value={newsText} color={newsColor} />
       <Chip label="TELEGRAM" value={tgText} color={tgColor} />
+      <Chip label="DISCORD" value={dcText} color={dcColor} />
     </div>
   );
 }
