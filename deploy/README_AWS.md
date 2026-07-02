@@ -80,9 +80,20 @@ Copy the contents from your local `.env` (template: `.env.example`):
 
 ## 5. Smoke test (foreground, before systemd)
 
+A foreground process dies with your SSH session — a dropped connection here kills the
+smoke test mid-run. Run it inside **tmux** so it survives disconnects (tmux is
+preinstalled on Ubuntu AMIs; if not: `sudo apt -y install tmux`):
+
 ```bash
+tmux new -s atlas                 # open a persistent session named "atlas"
+cd ~/atlas
 ATLAS_API_HOST=0.0.0.0 venv/bin/python -m src.main
 ```
+
+Detach (leave it running) with `Ctrl-B` then `D`; reattach any time — even from a
+brand-new SSH login — with `tmux attach -t atlas`. See §8 for the fuller tmux
+cheat-sheet. This is ONLY for interactive runs: the 24/7 service itself is managed
+by systemd (§6), which needs no tmux.
 
 Watch the startup order: collector seeds both symbols → calendar LIVE → news
 silent-seed → first AtlasState → serving. Then, from your local machine:
@@ -165,14 +176,33 @@ run inside this one process — nothing else to schedule on the host (no cron).
 | Health from your machine | `curl http://<EC2_IP>:8000/api/health` |
 
 **Foreground debugging** — to run manually and watch it live, stop the service first
-so port 8000 is free, and restart it when done:
+so port 8000 is free, and restart it when done. Do it inside tmux so a dropped SSH
+connection doesn't kill the debug run:
 
 ```bash
+tmux new -s atlas-debug
 sudo systemctl stop atlas
 cd ~/atlas
 ATLAS_API_HOST=0.0.0.0 venv/bin/python -m src.main    # Ctrl-C to quit
 sudo systemctl start atlas
+exit                                                  # closes the tmux session
 ```
+
+**tmux cheat-sheet** (for any long interactive work over SSH — foreground runs,
+watching `journalctl -f`, slow `pip install`s; the systemd service itself never
+needs tmux):
+
+| Action | Command / keys |
+|---|---|
+| New named session | `tmux new -s <name>` |
+| Detach (keeps everything running) | `Ctrl-B`, then `D` |
+| List sessions | `tmux ls` |
+| Reattach (works from a fresh SSH login) | `tmux attach -t <name>` |
+| Scroll output | `Ctrl-B`, then `[` — arrows/PgUp to scroll, `q` to leave |
+| Kill a session you're done with | `exit` inside it, or `tmux kill-session -t <name>` |
+
+If SSH drops while attached, nothing is lost — log back in and `tmux attach -t <name>`
+puts you exactly where you were.
 
 ## Troubleshooting
 
