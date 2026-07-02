@@ -153,26 +153,31 @@ def test_well_phrased_etf_approval_alerts_btc_bullish():
     assert scorer.infer_news_direction("Bitcoin ETF approved by SEC")["btc"] == "bullish"
 
 
-# ── GAPS the replay surfaced (documented, not weakened — see the report) ──────
-# These assert the EXPECTED-CORRECT trader outcome; they xfail because the current
-# keyword/direction coverage does not yet meet it. A future fix → xpass (noticed).
-@pytest.mark.xfail(reason="GAP-1: 'airstrikes' (plural) missing from TIER_1_KEYWORDS "
-                          "— a real geopolitical shock phrased this way scores 1",
-                   strict=True)
+# ── Breaking-news coverage gaps the replay surfaced — now CLOSED (GAP-1/2/3) ──────
+# These assert the EXPECTED-CORRECT trader outcome. They were xfail tripwires until
+# the scorer's keyword/direction coverage was extended; they now pass (the fix is in
+# TIER_1_KEYWORDS + scorer._NEWS_THEMES + the ETF verb-proximity rule).
 def test_gap_airstrikes_plural_should_alert():
+    # GAP-1: the plural "airstrikes" is now a Tier-1 keyword → a real geo shock alerts.
     assert scorer.score_headline("Israel launches airstrikes on Iran", 0.95)["score"] >= 4
+    d = scorer.infer_news_direction("Israel launches airstrikes on Iran")
+    assert d["xau"] == "bullish"                         # safe-haven bid (has a real edge)
 
 
-@pytest.mark.xfail(reason="GAP-2: 'SEC approves spot Bitcoin ETF' misses — 'approves "
-                          "etf' is not adjacent, so this headline scores 1",
-                   strict=True)
 def test_gap_spot_etf_approval_phrasing_should_alert():
+    # GAP-2: "approves … etf" non-adjacent now scores AND reads BTC-bullish.
     assert scorer.score_headline("SEC approves spot Bitcoin ETF", 0.95)["score"] >= 4
+    d = scorer.infer_news_direction("SEC approves spot Bitcoin ETF")
+    assert d["btc"] == "bullish" and d["theme"] == "ETF approval"
 
 
-@pytest.mark.xfail(reason="GAP-3: an exchange hack scores 4 but infers Mixed/Mixed — "
-                          "§8 says BTC-down / XAU-up (flight to safety) is not encoded",
-                   strict=True)
+def test_gap_spot_etf_denial_reads_bearish():
+    # The mirror: a rejection of the SAME noun must read BEARISH, not approval.
+    d = scorer.infer_news_direction("SEC rejects spot Bitcoin ETF again")
+    assert d["btc"] == "bearish" and d["theme"] == "ETF denial"
+
+
 def test_gap_exchange_hack_should_infer_btc_down_xau_up():
+    # GAP-3: the §8 hack → BTC-down / XAU-up (flight to safety) is now encoded.
     d = scorer.infer_news_direction("Major crypto exchange hacked, $1.5B stolen")
     assert d["btc"] == "bearish" and d["xau"] == "bullish"

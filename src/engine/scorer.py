@@ -85,9 +85,12 @@ _NEWS_THEMES: tuple[tuple[str, tuple[str, ...], tuple[str, str, str]], ...] = (
       "hotter-than-expected"),
      (_BEARISH, _BULLISH, _BULLISH)),
     # 4 — exchange hack / theft: BTC bid pulled, flight-to-safety bid for gold.
+    #     GAP-3: the past/plural + bare "stolen"/"theft"/"heist" forms a live headline
+    #     actually uses ("exchange hacked, $1.5B stolen") were missing, so a real hack
+    #     scored 4 but inferred Mixed/Mixed instead of the §8 BTC↓/XAU↑.
     ("hack",
-     ("hack", "exploit", "breach", "drained", "drains", "stolen funds",
-      "siphoned"),
+     ("hack", "hacked", "hacks", "exploit", "breach", "drained", "drains",
+      "stolen funds", "stolen", "theft", "heist", "siphoned"),
      (_BEARISH, _BULLISH, _MIXED)),
     # 5 — ETF approval / launch: structurally BTC bullish; gold largely unaffected.
     ("ETF approval",
@@ -113,9 +116,22 @@ _NEWS_THEMES: tuple[tuple[str, tuple[str, ...], tuple[str, str, str]], ...] = (
      (_MIXED, _BEARISH, _MIXED)),
     # 9 — war / attack / invasion / military strike: risk-off, classic gold haven surge.
     ("geopolitical",
-     ("war", "attack", "invasion", "invades", "missile", "airstrike",
-      "military strike", "strike"),
+     ("war", "attack", "attacks", "invasion", "invades", "missile", "airstrike",
+      "airstrikes", "military strike", "strike"),
      (_MIXED, _BULLISH, _BULLISH)),
+)
+
+# ── ETF decision verbs (GAP-2) — the VERB sets direction, and needn't sit adjacent to
+# "ETF" ("SEC approves spot Bitcoin ETF"). NOUN forms ("approval"/"denial") stay with
+# the _NEWS_THEMES entries above; these are the VERBS the theme phrases can't reach
+# non-adjacently. Denial is checked first so a rejection is never read as an approval
+# on the shared "etf" noun.
+_ETF_APPROVE_VERBS: tuple[str, ...] = (
+    "approve", "approves", "approved", "greenlight", "greenlights", "greenlit",
+)
+_ETF_DENY_VERBS: tuple[str, ...] = (
+    "reject", "rejects", "rejected", "deny", "denies", "denied",
+    "delay", "delays", "delayed", "postpone", "postpones", "postponed",
 )
 
 # Hawkish (BTC-bearish) themes whose directional read is VOIDED when a dovish /
@@ -221,7 +237,9 @@ _TIER1_EVENT_GROUP: dict[str, str] = {
     "approves etf": "etf", "etf denied": "etf", "etf rejected": "etf",
     # One geopolitical conflict.
     "war": "geo", "attack": "geo", "attacks": "geo", "invasion": "geo",
-    "invades": "geo", "missile": "geo", "airstrike": "geo",
+    "invades": "geo", "missile": "geo", "airstrike": "geo", "airstrikes": "geo",
+    # ETF spot-decision noun (GAP-2) — same catalyst as the approval/denial keywords.
+    "spot bitcoin etf": "etf", "spot etf": "etf",
     # One exchange hack / exploit.
     "hack": "hack", "hacked": "hack", "hacks": "hack",
     "exploit": "hack", "exploits": "hack", "exploited": "hack",
@@ -295,6 +313,17 @@ def infer_news_direction(text: str) -> dict:
     for the formatter to read off the returned directions.
     """
     cleaned = _strip_exclusions((text or "").lower())
+
+    # GAP-2: ETF decision — the verb ("approves"/"rejects") sets direction and needn't
+    # be adjacent to "etf", which the adjacency-based theme phrases can't catch. Only
+    # engages when "etf" is present; denial checked first so a rejection isn't read as
+    # an approval. Noun-only phrasings ("etf approval") still fall to the theme table.
+    if re.search(r"\betf\b", cleaned):
+        if _contains_any(cleaned, _ETF_DENY_VERBS):
+            return {"btc": _BEARISH, "xau": _MIXED, "dxy": _MIXED, "theme": "ETF denial"}
+        if _contains_any(cleaned, _ETF_APPROVE_VERBS):
+            return {"btc": _BULLISH, "xau": _MIXED, "dxy": _MIXED, "theme": "ETF approval"}
+
     for label, keywords, (btc, xau, dxy) in _NEWS_THEMES:
         if any(re.search(rf"\b{re.escape(kw)}\b", cleaned) for kw in keywords):
             # A HAWKISH theme negated by dovish context ("rate hike bets VANISH",

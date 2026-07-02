@@ -1033,7 +1033,19 @@ asserts the POST reached `…/bot<token>/sendMessage` carrying the correct `chat
 outward-facing and would spam the chat on every CI run; offer stands to do one manual
 live send to confirm delivery if you want it.)
 
-## Finding C — 3 breaking-news coverage gaps surfaced by the replay
+## Finding C — 3 breaking-news coverage gaps surfaced by the replay — ✅ RESOLVED (2026-07-02)
+
+> **✅ RESOLVED — 2026-07-02.** All three gaps closed; the `xfail` tripwires are now
+> real passing tests (suite 653+3xfail → **657 passed, 0 xfailed**). **GAP-1**:
+> `"airstrikes"` added to `TIER_1_KEYWORDS` + the geopolitical direction theme +
+> `_TIER1_EVENT_GROUP`. **GAP-2**: `"spot bitcoin etf"`/`"spot etf"` added to
+> `TIER_1_KEYWORDS`, and a verb-proximity rule in `infer_news_direction` reads the ETF
+> decision's direction from the verb (`approves`/`rejects`) even when it isn't adjacent
+> to "etf" — denial checked first so a rejection never reads as an approval. **GAP-3**:
+> the hack direction theme gained `hacked`/`hacks`/`stolen`/`theft`/`heist`, so a real
+> exchange hack now infers BTC↓/XAU↑ (§8 flight-to-safety), not Mixed/Mixed. Tests in
+> `tests/test_historical_replay.py` (+ an ETF-denial mirror). No false positives
+> introduced (all `test_scorer.py` exclusion/precedence tests still pass).
 
 `HISTORICAL_REPLAY_REPORT.md` §4 details these (each pinned as a strict `xfail` so a
 future fix is noticed): **GAP-1** `"airstrikes"` (plural) missing from

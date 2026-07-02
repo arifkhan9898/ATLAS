@@ -429,6 +429,12 @@ TIER_1_KEYWORDS = [
     "etf approved", "approves etf", "etf denied", "etf rejected",
     "hacked", "hacks", "exploits", "exploited",
     "attacks", "invades", "missile", "airstrike",
+    # GAP-1: the plural "airstrikes" ("launches airstrikes on…") missed the singular.
+    "airstrikes",
+    # GAP-2: a spot-ETF decision headline where the verb and "ETF" aren't adjacent
+    # ("SEC approves spot Bitcoin ETF") matched none of the "approves etf" phrases.
+    # The spot-ETF noun IS the Tier-1 catalyst; the verb sets direction (scorer.py).
+    "spot bitcoin etf", "spot etf",
 ]
 TIER_2_KEYWORDS = [
     "ppi", "adp", "dot plot", "treasury auction", "tariff", "tariffs",
