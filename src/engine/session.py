@@ -21,7 +21,7 @@ exactly one window (proven by tests/test_session.py).
 from __future__ import annotations
 
 import logging
-from datetime import datetime, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 
 import pytz
 
@@ -30,6 +30,7 @@ from config.settings import (
     DHAKA_TZ,
     SESSION_RED_MINUTES,
     SESSION_WINDOWS,
+    SESSION_WINDOWS_US_DST,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,15 +86,53 @@ def _window_bounds(start: str, end: str) -> tuple[int, int]:
     return start_min, end_min
 
 
-# Windows sorted chronologically by start minute; computed once at import.
-# Each entry: (name, start_min, end_min, base_quality).
-_ORDERED_WINDOWS: list[tuple[str, int, int, str]] = sorted(
-    (
-        (name, *_window_bounds(start, end), quality)
-        for name, (start, end, quality) in SESSION_WINDOWS.items()
-    ),
-    key=lambda w: w[1],
-)
+def _order_windows(
+    windows: dict[str, tuple[str, str, str]]
+) -> list[tuple[str, int, int, str]]:
+    """Sort a window map chronologically by start minute. Each entry:
+    (name, start_min, end_min, base_quality)."""
+    return sorted(
+        (
+            (name, *_window_bounds(start, end), quality)
+            for name, (start, end, quality) in windows.items()
+        ),
+        key=lambda w: w[1],
+    )
+
+
+# Two calibrations, computed once at import: the base (US EST / winter) table and the
+# US-DST (EDT / summer) table where the London/NY windows sit 1h earlier in Dhaka (A2).
+_ORDERED_WINDOWS: list[tuple[str, int, int, str]] = _order_windows(SESSION_WINDOWS)
+_ORDERED_WINDOWS_DST: list[tuple[str, int, int, str]] = _order_windows(SESSION_WINDOWS_US_DST)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """The date of the ``n``-th ``weekday`` (Mon=0..Sun=6) in ``month``/``year``."""
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (n - 1) * 7)
+
+
+def _is_us_dst(dhaka_dt: datetime) -> bool:
+    """True when ``dhaka_dt``'s calendar day is inside the US Daylight span (A2).
+
+    US DST rule: 2nd Sunday of March → 1st Sunday of November. Day-granularity (the
+    2am-local transition instant is not modelled) — sufficient for session BANDS, and
+    mirrors how the hardcoded calendar hand-encodes the same EDT/EST 1h offset.
+    """
+    d = dhaka_dt.date()
+    start = _nth_weekday(d.year, 3, 6, 2)    # 2nd Sunday of March
+    end = _nth_weekday(d.year, 11, 6, 1)     # 1st Sunday of November
+    return start <= d < end
+
+
+def _windows_for(
+    dhaka_dt: datetime,
+) -> tuple[list[tuple[str, int, int, str]], dict[str, tuple[str, str, str]]]:
+    """Select the (ordered_windows, windows_map) calibration for ``dhaka_dt`` (A2)."""
+    if _is_us_dst(dhaka_dt):
+        return _ORDERED_WINDOWS_DST, SESSION_WINDOWS_US_DST
+    return _ORDERED_WINDOWS, SESSION_WINDOWS
 
 
 def _dhaka_tz() -> tzinfo:
@@ -114,23 +153,27 @@ def _ensure_aware_dhaka(now: datetime) -> datetime:
     return now.astimezone(tz)
 
 
-def _find_window(minute_of_day: int) -> tuple[str, int, int, str]:
+def _find_window(
+    minute_of_day: int, ordered: list[tuple[str, int, int, str]]
+) -> tuple[str, int, int, str]:
     """Return the window (name, start_min, end_min, base_quality) covering a minute."""
-    for entry in _ORDERED_WINDOWS:
+    for entry in ordered:
         _name, start_min, end_min, _quality = entry
         if start_min <= minute_of_day < end_min:
             return entry
-    # Unreachable when SESSION_WINDOWS tiles the full day (asserted in tests).
+    # Unreachable when the window table tiles the full day (asserted in tests).
     raise RuntimeError(  # pragma: no cover
-        f"No session window covers minute {minute_of_day}; SESSION_WINDOWS has a gap."
+        f"No session window covers minute {minute_of_day}; the window table has a gap."
     )
 
 
-def _next_window(current_name: str) -> tuple[str, int, int, str]:
+def _next_window(
+    current_name: str, ordered: list[tuple[str, int, int, str]]
+) -> tuple[str, int, int, str]:
     """Return the chronologically next window, wrapping past midnight."""
-    names = [w[0] for w in _ORDERED_WINDOWS]
+    names = [w[0] for w in ordered]
     idx = names.index(current_name)
-    return _ORDERED_WINDOWS[(idx + 1) % len(_ORDERED_WINDOWS)]
+    return ordered[(idx + 1) % len(ordered)]
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -156,7 +199,8 @@ def get_session_state(
     minute_of_day = dhaka_now.hour * 60 + dhaka_now.minute
     is_weekend = dhaka_now.weekday() >= 5  # 5 = Saturday, 6 = Sunday
 
-    name, _start_min, end_min, base_quality = _find_window(minute_of_day)
+    ordered, _wmap = _windows_for(dhaka_now)   # A2: EST vs EDT calibration
+    name, _start_min, end_min, base_quality = _find_window(minute_of_day, ordered)
     level = _QUALITY_TO_LEVEL[base_quality]
     downgrades_applied: list[str] = []
 
@@ -220,7 +264,7 @@ def get_session_state(
             name, base_quality, final_quality, reason,
         )
 
-    next_name, next_start_min, _ne, _nq = _next_window(name)
+    next_name, next_start_min, _ne, _nq = _next_window(name, ordered)
 
     return {
         "session_name": name,
@@ -248,7 +292,8 @@ def current_window_name(now: datetime) -> str:
     """
     dhaka_now = _ensure_aware_dhaka(now)
     minute_of_day = dhaka_now.hour * 60 + dhaka_now.minute
-    return _find_window(minute_of_day)[0]
+    ordered, _wmap = _windows_for(dhaka_now)
+    return _find_window(minute_of_day, ordered)[0]
 
 
 def current_window_open(now: datetime) -> datetime:
@@ -262,7 +307,8 @@ def current_window_open(now: datetime) -> datetime:
     """
     dhaka_now = _ensure_aware_dhaka(now)
     minute_of_day = dhaka_now.hour * 60 + dhaka_now.minute
-    _name, start_min, _end_min, _quality = _find_window(minute_of_day)
+    ordered, _wmap = _windows_for(dhaka_now)
+    _name, start_min, _end_min, _quality = _find_window(minute_of_day, ordered)
     return dhaka_now.replace(
         hour=start_min // 60, minute=start_min % 60, second=0, microsecond=0
     )
@@ -284,9 +330,10 @@ def get_day_schedule(now: datetime, is_weekend_aware: bool = True) -> list[dict]
     dhaka_now = _ensure_aware_dhaka(now)
     minute_of_day = dhaka_now.hour * 60 + dhaka_now.minute
     is_weekend = dhaka_now.weekday() >= 5
+    ordered, wmap = _windows_for(dhaka_now)   # A2: EST vs EDT calibration
 
     schedule: list[dict] = []
-    for name, start_min, end_min, base_quality in _ORDERED_WINDOWS:
+    for name, start_min, end_min, base_quality in ordered:
         display_quality = base_quality
         if (
             is_weekend_aware
@@ -302,8 +349,8 @@ def get_day_schedule(now: datetime, is_weekend_aware: bool = True) -> list[dict]
         else:
             status = "upcoming"
 
-        # Echo the original 'HH:MM' strings straight from config for display fidelity.
-        start_str, end_str, _q = SESSION_WINDOWS[name]
+        # Echo the calibration's own 'HH:MM' strings for display fidelity.
+        start_str, end_str, _q = wmap[name]
         schedule.append(
             {
                 "name": name,

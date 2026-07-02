@@ -53,6 +53,7 @@ from config.settings import (
     SEED_REPAIR_INTERVAL,
     SPARK_POINTS,
     STALE_SECONDS,
+    WS_STALE_SECONDS,
     WS_BACKOFF_BASE,
     WS_BACKOFF_MAX,
     XAU_SYMBOL,
@@ -316,6 +317,12 @@ class AssetState:
     # Drives the staleness guard so quiet PAXG periods aren't falsely flagged: kline
     # messages keep proving liveness even when no trade prints.
     last_message_time: datetime | None = None
+    # Audit A3: bumped ONLY by streamed WS frames (never a REST seed), so a dead
+    # tick-stream surfaces even while re-seeds keep last_message_time fresh. None until
+    # the first live frame — a fresh-seeded-but-not-yet-streaming symbol is NOT flagged
+    # (that's the honest startup state); it only trips once the tape was alive then went
+    # silent > WS_STALE_SECONDS.
+    last_ws_message_time: datetime | None = None
 
 
 class PriceCollector:
@@ -540,6 +547,7 @@ class PriceCollector:
                 return
             # ANY successfully handled message (trade OR kline) proves liveness.
             state.last_message_time = now
+            state.last_ws_message_time = now   # A3: live-tape clock (WS frames only)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Dropped malformed price message: %s", exc)
 
@@ -574,10 +582,22 @@ class PriceCollector:
         state = self._assets[symbol]  # KeyError on an untracked symbol is intentional
         klines = list(state.klines)
         now = _now_dhaka()
-        is_stale = (
+        time_stale = (
             state.last_message_time is None
             or (now - state.last_message_time).total_seconds() > STALE_SECONDS
         )
+        # A3: the live tape went dark (WS was alive, now silent > WS_STALE_SECONDS) even
+        # though re-seeds may keep last_message_time fresh. None → never streamed yet →
+        # not flagged here (the honest startup state; time_stale still governs a cold feed).
+        ws_stale = (
+            state.last_ws_message_time is not None
+            and (now - state.last_ws_message_time).total_seconds() > WS_STALE_SECONDS
+        )
+        # M3: too few candles to support a true 24h change / a real ATR percentile — a
+        # thin/truncated REST seed must not read as a healthy feed that could reach
+        # AGGRESSIVE (change_24h would be mislabelled against a <24h-old candle).
+        thin_history = 0 < len(klines) < _BARS_PER_DAY
+        is_stale = time_stale or ws_stale or thin_history
         last_update = (
             state.last_message_time.isoformat()
             if state.last_message_time is not None

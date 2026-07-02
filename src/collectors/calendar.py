@@ -41,6 +41,7 @@ import pytz
 
 from config import events_2026
 from config.settings import (
+    BROWSER_USER_AGENT,
     CALENDAR_COUNTRY_FILTER,
     CALENDAR_COUNTRY_LABELS,
     CALENDAR_FEED_URL,
@@ -397,7 +398,12 @@ async def fetch_live_calendar() -> list[dict]:
     import httpx  # lazy import — keeps the pure layer network-free
 
     try:
-        async with httpx.AsyncClient(timeout=CALENDAR_FETCH_TIMEOUT) as client:
+        # P2: a browser-like UA — faireconomy/ForexFactory 403 the default python-httpx
+        # agent, and a silent block degrades to the (C2/C3-risky) fallback.
+        async with httpx.AsyncClient(
+            timeout=CALENDAR_FETCH_TIMEOUT,
+            headers={"User-Agent": BROWSER_USER_AGENT},
+        ) as client:
             resp = await client.get(CALENDAR_FEED_URL)
         if resp.status_code != 200:
             logger.warning("calendar feed returned HTTP %s — treating as down", resp.status_code)
@@ -509,6 +515,32 @@ def get_next_tier1_event(
     event, dt = min(future, key=lambda pair: pair[1])
     minutes_until = int((dt - now).total_seconds() // 60)
     return (event, minutes_until)
+
+
+def get_last_tier1_event(
+    now: datetime | None = None,
+) -> tuple[dict, int] | tuple[None, None]:
+    """Most-recent cached Tier-1 event at/before ``now`` + minutes SINCE it (SYNC).
+
+    The M1 post-release-blackout seam (mirrors get_next_tier1_event, but backwards):
+    a just-released Tier-1 is invisible to the forward-only ``get_next_tier1_event``,
+    so the stance had no post-print cool-off. Returns ``(None, None)`` when no past
+    Tier-1 exists. Works on the hardcoded fallback too (no ``actual`` needed — unlike
+    the surprise layer), so the blackout fires even without a computed surprise.
+    """
+    if now is None:
+        now = _now_dhaka()
+    now = _ensure_aware_dhaka(now)
+    past = [
+        (e, _parse(e["datetime_dhaka"]))
+        for e in _calendar_cache
+        if e["tier"] == 1 and _parse(e["datetime_dhaka"]) <= now
+    ]
+    if not past:
+        return (None, None)
+    event, dt = max(past, key=lambda pair: pair[1])
+    minutes_since = int((now - dt).total_seconds() // 60)
+    return (event, minutes_since)
 
 
 def get_recent_released_events(

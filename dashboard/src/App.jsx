@@ -43,6 +43,12 @@ export default function App() {
   // number is never mistaken for a live one. The numbers stay visible (last-known
   // is useful) but visibly desaturated.
   const dimmed = status !== "live" || isStale;
+  // Audit D4.2/AD6-5: extend the desaturation treatment to the DERIVED panels (news
+  // meter, timelines, alert feed) too — not just the price panels — so no frozen
+  // readout renders as if it were live.
+  const dimStyle = dimmed
+    ? { filter: "grayscale(0.8)", opacity: 0.6, transition: "filter 0.3s ease, opacity 0.3s ease" }
+    : null;
 
   const btc = state?.btc || {};
   const xau = state?.xau || {};
@@ -132,7 +138,8 @@ export default function App() {
         </div>
       ) : (
         <div style={{ padding: "16px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
-          {/* Stance Banner */}
+          {/* Stance Banner — desaturates + freezes its pulse when the feed is
+              stale/reconnecting (audit D4.2/AD6-5), matching the price panels. */}
           <StanceBar
             stance={state.stance}
             reason={state.stance_reason}
@@ -140,6 +147,7 @@ export default function App() {
             sessionQuality={state.session_quality}
             nextEvent={state.next_event_name}
             nextEventMinutes={state.next_event_minutes}
+            dimmed={dimmed}
           />
 
           {/* Per-source health — calendar / news feeds / Telegram deliverability
@@ -167,7 +175,7 @@ export default function App() {
               biasReason={state.xau_bias_reason}
               dimmed={dimmed}
             />
-            <div style={{ display: "flex", flexDirection: "column", gap: 14, width: 200, flexShrink: 0 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 14, width: 200, flexShrink: 0, ...dimStyle }}>
               <NewsRiskMeter
                 level={state.news_risk_level}
                 nextEvent={state.next_event_name}
@@ -176,8 +184,8 @@ export default function App() {
             </div>
           </div>
 
-          {/* Bottom Row */}
-          <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+          {/* Bottom Row — desaturated with the rest when the feed isn't live */}
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", ...dimStyle }}>
             <div style={{ flex: "1.1 1 280px" }}>
               <SessionTimeline schedule={state.day_schedule} />
             </div>

@@ -35,6 +35,9 @@ XAU_SYMBOL = "PAXGUSDT"
 # name -> (start "HH:MM", end "HH:MM", base_quality). Times are Dhaka (UTC+6).
 # base_quality is one of GREEN | YELLOW | RED; downgrades are applied in
 # session.py (news proximity, ATR spike, weekend) on top of these bases.
+# The BASE table is calibrated to US STANDARD time (EST, winter): a US 09:30 NY open
+# lands 19:30 Dhaka, matching the London/NY Overlap start below (and the hardcoded
+# calendar's EST 19:30 releases). See SESSION_WINDOWS_US_DST for the summer offset.
 SESSION_WINDOWS: dict[str, tuple[str, str, str]] = {
     "Dead Zone":         ("00:00", "06:00", "RED"),
     "Asia Open":         ("06:00", "09:00", "YELLOW"),
@@ -46,6 +49,26 @@ SESSION_WINDOWS: dict[str, tuple[str, str, str]] = {
     "London/NY Overlap": ("19:30", "21:30", "GREEN"),
     "NY Core":           ("21:30", "23:00", "YELLOW"),
     "NY Close":          ("23:00", "00:00", "RED"),
+}
+
+# Audit A2 — DST-aware calibration. Asia/Dhaka has no DST, but London/NY DO: during
+# US Daylight time (EDT, 2nd Sun Mar → 1st Sun Nov) the London/NY sessions occur 1h
+# EARLIER in Dhaka (a US 09:30 open is 18:30 Dhaka, not 19:30 — exactly the EDT 18:30
+# vs EST 19:30 offset the hardcoded calendar already encodes). session.py selects this
+# table for dates inside the US-DST span. The London/NY block (Pre-London → NY Close)
+# is shifted 1h earlier; the slack is absorbed by a 1h-shorter Asia Close and a
+# 1h-longer NY Close so the day still tiles exactly (no gaps/overlaps).
+SESSION_WINDOWS_US_DST: dict[str, tuple[str, str, str]] = {
+    "Dead Zone":         ("00:00", "06:00", "RED"),
+    "Asia Open":         ("06:00", "09:00", "YELLOW"),
+    "Asia Momentum":     ("09:00", "11:00", "GREEN"),
+    "Asia Close":        ("11:00", "12:00", "YELLOW"),   # -1h (gives the hour to Pre-London)
+    "Pre-London":        ("12:00", "14:00", "YELLOW"),   # ── London/NY block, all -1h ──
+    "London Open":       ("14:00", "16:30", "GREEN"),
+    "London Core":       ("16:30", "18:30", "GREEN"),
+    "London/NY Overlap": ("18:30", "20:30", "GREEN"),
+    "NY Core":           ("20:30", "22:00", "YELLOW"),
+    "NY Close":          ("22:00", "00:00", "RED"),      # +1h (absorbs the freed hour)
 }
 
 # Valid session-quality values. Used as the validation oracle in the test suite
@@ -124,6 +147,13 @@ ALERT_SCORE_MIN = 4        # score >= this (out of 5) → immediate Telegram + D
 # ── Telegram / Morning Brief (CLAUDE.md §9 Type A — Session 4) ────────────────
 MORNING_BRIEF_HOUR = 6     # daily Morning Brief fires at this Dhaka hour…
 MORNING_BRIEF_MINUTE = 0   # …and this minute (06:00 Dhaka)
+MORNING_BRIEF_LEAD_MINUTES = 2   # audit P1: fire this many minutes BEFORE 06:00 so the
+                                 # brief is in the trader's hand BY 06:00 (it lands seconds
+                                 # after firing). The brief's own caption stamps the ACTUAL
+                                 # build time, so a late (misfire-grace) send is labelled
+                                 # honestly rather than a fixed "06:00".
+BRIEF_SEND_MAX_ATTEMPTS = 3      # audit A4: bounded retry on a total (both-channel) failure
+BRIEF_RETRY_DELAY_SECONDS = 10   # short backoff between brief send attempts
 POST_EVENT_BLACKOUT_MINUTES = 30  # blackout extends this many minutes AFTER an event
                                   # (pre-event side reuses STANDDOWN_MINUTES = 30)
 TELEGRAM_API_BASE = "https://api.telegram.org"  # Bot API host (no trailing slash)
@@ -143,6 +173,12 @@ STALE_SECONDS = 45         # snapshot is_stale if no message within this many se
                            # Widened from 30 (== STATE_REBUILD_SECONDS) so a quiet symbol
                            # does not flap stale at a rebuild boundary (T3). Both symbols
                            # share one combined stream, so this is intentionally not per-asset.
+WS_STALE_SECONDS = 90      # audit A3: a SEPARATE live-tape clock, bumped only by STREAMED
+                           # WS frames (not REST re-seeds). Once the socket has proven
+                           # itself and then goes silent this long, the snapshot reads
+                           # stale even while REST re-seeds keep last_message_time fresh —
+                           # so a dead tick-stream can't hide behind coarse re-seeds. 90s
+                           # (3× the rebuild) gives margin over a normal quick reconnect.
 WS_BACKOFF_BASE = 1.0      # exponential reconnect backoff base (seconds)
 WS_BACKOFF_MAX = 60.0      # reconnect backoff ceiling (seconds)
 KLINE_INTERVAL = "5m"      # candle interval for both REST seed and WS stream
@@ -180,12 +216,30 @@ CVD_SESSION_ANCHOR = True
 # hardcoded config/events_2026.py fallback fully covers its absence — calendar.py
 # NEVER leaves ATLAS without a calendar (graceful degradation, CLAUDE.md §11).
 CALENDAR_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-CALENDAR_REFRESH_MINUTES = 30      # APScheduler re-fetch cadence (minutes)
+CALENDAR_REFRESH_MINUTES = 60      # APScheduler re-fetch cadence (minutes). Audit P2:
+                                   # raised 30→60 — the this-week JSON changes only a few
+                                   # times a week, so hourly is plenty and halves the
+                                   # block/ratelimit exposure on faireconomy.
+# Audit P2: faireconomy/ForexFactory historically 403 non-browser agents (httpx's
+# default is "python-httpx/…"). A browser-like UA cuts the block risk; a persistent
+# block would silently degrade to the fallback and feed the C2/C3 falsely-optimistic
+# path, so this is not cosmetic.
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 CALENDAR_COUNTRY_FILTER = "USD"    # ATLAS is US-macro focused for BTC/XAU (§6, §8)
 CALENDAR_COUNTRY_LABELS = {"USD", "US", "UNITED STATES"}  # accepted US country labels
                                    # (case-insensitive; hardens parse against a feed relabel)
 CALENDAR_MIN_EVENTS_SANITY = 3     # fewer live events than this → treat feed as failed
 CALENDAR_FETCH_TIMEOUT = 10        # httpx GET timeout for the feed (seconds)
+
+# ── Breaking-news per-feed backoff (audit P3) ────────────────────────────────
+# A feed that 429/503s is skipped for an escalating cooldown (base × 2^streak, capped)
+# instead of being hammered at the fixed poll cadence — avoids escalating a rate-limit
+# into an IP block. Resets on the first success.
+NEWS_FEED_BACKOFF_BASE_SECONDS = 300    # ~2–3 poll cycles skipped after the 1st failure
+NEWS_FEED_BACKOFF_MAX_SECONDS = 3600    # cap the cooldown at 1h
 
 # ── Breaking-news monitor (CLAUDE.md §6 RSS, §9 Type C — Session 6) ───────────
 # RSS sources scanned for UNSCHEDULED high-impact headlines. Each is
@@ -278,6 +332,18 @@ NEWS_DIRECTION_NEGATORS: tuple[str, ...] = (
 # store. Additive + fully failure-isolated (see src/outputs/alert_log.py). Under
 # data/ (gitignored).
 ALERT_LOG_PATH = str(_PROJECT_ROOT / "data" / "alerts_log.jsonl")
+ALERT_LOG_MAX_BYTES = 5 * 1024 * 1024   # audit P4: rotate the JSONL past this (~5 MB).
+                                        # On overflow the current file rolls to a single
+                                        # ".1" backup and a fresh file starts, so disk is
+                                        # bounded to ~2× this and reads stay bounded too.
+
+# ── Manual STANDDOWN kill-switch (audit AD6-4) ───────────────────────────────
+# The ONLY operator control: create this sentinel file to force the stance to
+# STANDDOWN (a gut call, a headline the RSS set missed, a broker outage); delete it
+# to release. Read every rebuild (no restart needed). ATLAS never trades (§2), so this
+# is advisory-only — it just makes the cockpit/alerts say STAND DOWN. Under data/
+# (gitignored) so it never lands in git.
+FORCE_STANDDOWN_FILE = str(_PROJECT_ROOT / "data" / "force_standdown")
 
 # Stopwords dropped during normalisation before dedup token-similarity. Kept SMALL
 # by design — they only shape dedup, never keyword tiering (which runs on raw text).

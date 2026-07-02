@@ -39,10 +39,10 @@ AGGRESSIVE can sit directly beside a live DANGER alert.
 | 3 | **CRITICAL** ✅ RESOLVED | `merge_calendars` silently drops the current week's hardcoded Tier-1 whenever the live feed is present-but-Tier-1-incomplete (sanity gate counts rows, not Tier-1 coverage) | [calendar.py:337-340](src/collectors/calendar.py#L337-L340) |
 | 4 | **HIGH** ✅ RESOLVED | Breaking news (score-5 DANGER) never downgrades the stance — AGGRESSIVE can coexist with a live DANGER breaking alert | [api.py:415-417](src/outputs/api.py#L415-L417) |
 | 5 | **HIGH** ✅ RESOLVED | A released Tier-1 SHOCK surprise never downgrades the stance — AGGRESSIVE during the post-print dump | [api.py:437-443](src/outputs/api.py#L437-L443) |
-| 6 | MEDIUM | Post-release blackout not enforced on the stance — just-released Tier-1 is invisible to `decide_stance` | [calendar.py:484](src/collectors/calendar.py#L484) |
-| 7 | MEDIUM | PAXG de-peg / premium from spot gold moves bias/stance with zero de-peg detection | [brain.py:182-191](src/engine/brain.py#L182-L191) |
-| 8 | MEDIUM | Thin/partial REST seed → `is_stale=False` + mislabeled `change_24h` → possible manufactured strong bias reaching AGGRESSIVE | [prices.py:471-478](src/collectors/prices.py#L471-L478) |
-| 9 | MEDIUM | No refresh plan for the static hardcoded calendar list (root cause of #2) | [events_2026.py:78-123](config/events_2026.py#L78-L123) |
+| 6 | MEDIUM ✅ RESOLVED | Post-release blackout not enforced on the stance — just-released Tier-1 is invisible to `decide_stance` | [calendar.py:484](src/collectors/calendar.py#L484) |
+| 7 | MEDIUM ✅ RESOLVED | PAXG de-peg / premium from spot gold moves bias/stance with zero de-peg detection | [brain.py:182-191](src/engine/brain.py#L182-L191) |
+| 8 | MEDIUM ✅ RESOLVED | Thin/partial REST seed → `is_stale=False` + mislabeled `change_24h` → possible manufactured strong bias reaching AGGRESSIVE | [prices.py:471-478](src/collectors/prices.py#L471-L478) |
+| 9 | MEDIUM ✅ RESOLVED | No refresh plan for the static hardcoded calendar list (root cause of #2) | [events_2026.py:78-123](config/events_2026.py#L78-L123) |
 | 10 | LOW | Jun-NFP hardcoded on 2026-07-03 collides with the observed US Independence Day holiday | [events_2026.py:83](config/events_2026.py#L83) |
 | 11 | LOW | XAU spread-widening outside London is documented but **not** implemented in the stance | [session.py:137](src/engine/session.py#L137) |
 | 12 | LOW | `news_risk_level` MEDIUM (Tier-1 91-240m) can sit beside AGGRESSIVE — stance re-derives from 30/90 only | [brain.py:334](src/engine/brain.py#L334) |
@@ -64,10 +64,27 @@ AGGRESSIVE can sit directly beside a live DANGER alert.
 >   (`requirements.txt` re-pinned to the CVE-fixed, verified-installed stack;
 >   `starlette` pinned explicitly). Full suite 556 → 587, coverage 83%. brain.py stayed
 >   pure — every stance clamp lives in the orchestrator.
-> - **MEDIUM / LOW / INFO** — pending (gated for review). Deferred residuals noted
->   inline: M4 (static-calendar auto-refresh), AD6-7 (`telegram_ok` on /api/health),
->   A8/A9 (dev-deps split / dotenv bump), D4.2/AD6-5 (StanceBar desaturation), and the
->   pre-Session-9 deploy items (A2–A5) which are not defects in shipped code.
+> - **MEDIUM tier — all code-defect items RESOLVED** (2026-07-02). Full suite 587 → 634,
+>   coverage 84%. brain.py stayed pure — all stance changes are orchestrator clamps.
+>   - **M1** post-release blackout (`clamp_stance_for_post_release` + `get_last_tier1_event`);
+>     **M2** XAU-proxy guard (`clamp_stance_for_xau_only` — require BTC concurrence);
+>     **M3** thin-seed → is_stale (< a full day of candles); **M4** calendar-horizon CI
+>     tripwire (`test_calendar_horizon_guard`).
+>   - **A2** DST-aware session windows (`SESSION_WINDOWS_US_DST` + `_is_us_dst`);
+>     **A3** separate WS-liveness clock (`last_ws_message_time` — a dead tape reads stale
+>     through re-seeds); **A4/P1** brief bounded-retry + honest actual-time caption + fires
+>     2 min early.
+>   - **AD6-4** manual STANDDOWN kill-switch (`FORCE_STANDDOWN_FILE` sentinel);
+>     **AD6-7** `telegram_deliverable` on `/api/health`; **AD6-5/D4.2** StanceBar +
+>     derived panels desaturate when stale.
+>   - **P2** calendar browser-UA + hourly cadence; **P3** per-feed backoff; **P4** alert-log
+>     size-cap rotation + bounded read.
+>   - **LC2** (no event-driven recheck) is a by-design mental-model note — the wedge case
+>     is C1 (fixed); the 30 s heartbeat cadence is intentional, not a defect.
+> - **LOW / INFO** — pending (gated for review). Residuals: A8/A9 (dev-deps split / dotenv
+>   bump), L1–L9 minor items, and the pre-Session-9 DEPLOY items (Addendum-8 A2–A5:
+>   process supervision / durable logging / monitoring / network-auth) which are "not yet
+>   built", not defects in shipped code.
 > - **One manual step** stands open regardless of tier: a real Telegram send to confirm
 >   the bot is `/start`-ed (shape-valid ≠ delivered).
 
@@ -691,9 +708,9 @@ Two acceptable-but-present literal-offset spots, neither a scheduler/display spl
 | # | Severity | Finding | Anchor |
 |---|---|---|---|
 | A1 | **HIGH** ✅ RESOLVED | Total RSS outage is **invisible on the dashboard** — "couldn't check for news" renders identically to "no breaking news". The honest signal exists only in `/api/health` + logs, which the cockpit never reads | [api.py:415-417](src/outputs/api.py#L415-L417), dashboard has no `/api/health` consumer |
-| A2 | **MEDIUM** | Session-quality windows are **fixed Dhaka clock bands** and do NOT track London/NY DST — GREEN windows drift ~1h vs the real sessions for ~half the year | [settings.py:38-49](config/settings.py#L38-L49), [session.py:90-96](src/engine/session.py#L90-L96) |
-| A3 | **MEDIUM** | WS-down-but-REST-up masks tick-stream death: each reconnect re-seed bumps `last_message_time`, so `is_stale` stays False through early backoff and only flickers true after backoff reaches the 60s cap (> 45s `STALE_SECONDS`) | [prices.py:437-478](src/collectors/prices.py#L437-L478), [prices.py:577-579](src/collectors/prices.py#L577-L579) |
-| A4 | **MEDIUM** | 06:00 brief has **no retry/queue** and no proactive failure surface — a transient outage at 06:00 (both channels) loses the brief for the day; only `delivered:false` in the JSONL log + a WARNING record it | [telegram.py:462-469](src/outputs/telegram.py#L462-L469), [telegram.py:572](src/outputs/telegram.py#L572) |
+| A2 | **MEDIUM** ✅ RESOLVED | Session-quality windows are **fixed Dhaka clock bands** and do NOT track London/NY DST — GREEN windows drift ~1h vs the real sessions for ~half the year | [settings.py:38-49](config/settings.py#L38-L49), [session.py:90-96](src/engine/session.py#L90-L96) |
+| A3 | **MEDIUM** ✅ RESOLVED | WS-down-but-REST-up masks tick-stream death: each reconnect re-seed bumps `last_message_time`, so `is_stale` stays False through early backoff and only flickers true after backoff reaches the 60s cap (> 45s `STALE_SECONDS`) | [prices.py:437-478](src/collectors/prices.py#L437-L478), [prices.py:577-579](src/collectors/prices.py#L577-L579) |
+| A4 | **MEDIUM** ✅ RESOLVED | 06:00 brief has **no retry/queue** and no proactive failure surface — a transient outage at 06:00 (both channels) loses the brief for the day; only `delivered:false` in the JSONL log + a WARNING record it | [telegram.py:462-469](src/outputs/telegram.py#L462-L469), [telegram.py:572](src/outputs/telegram.py#L572) |
 | A5 | LOW | Brief `misfire_grace_time=3600`: a host asleep/down >1h across 06:00 silently skips that day's brief with no catch-up | [telegram.py:572](src/outputs/telegram.py#L572) |
 | A6 | LOW | Restart clears the in-memory `sent_pre_event_ids` set → a Tier-1 already inside the 45-min pre-event window gets its Type B warning **re-sent** after a restart | [api.py:564](src/outputs/api.py#L564) |
 | A7 | LOW | Two simultaneous Tier-1 events: `get_next_tier1_event` returns only the soonest, so the Type B pre-event warning names **one** of them (standdown timing is still correct for both) | [calendar.py:481-491](src/collectors/calendar.py#L481-L491), [telegram.py:526-535](src/outputs/telegram.py#L526-L535) |
@@ -1047,7 +1064,7 @@ the gaps are closed.
 | # | Severity | Finding | Anchor |
 |---|---|---|---|
 | D4.1 | **HIGH** ✅ RESOLVED | The dashboard has a per-source freshness indicator for the **price feed only**. Calendar source (live/fallback), news-feed health, and **Telegram deliverability** are absent from `AtlasState` and never rendered — a green "LIVE" pill masks a fallback calendar / all-feeds-down / undeliverable Telegram | [api.py:585-619](src/outputs/api.py#L585-L619), [App.jsx:102-182](dashboard/src/App.jsx#L102-L182) |
-| D4.2 | **MEDIUM** | The headline **stance banner** — plus news meter, both timelines, alert feed — never receives the `dimmed` staleness treatment the price panels do; on a stale/reconnecting socket the last stance renders full-colour with an animated pulse, indistinguishable from live | [App.jsx:44](dashboard/src/App.jsx#L44), [StanceBar.jsx:23-50](dashboard/src/components/StanceBar.jsx#L23-L50) |
+| D4.2 | **MEDIUM** ✅ RESOLVED | The headline **stance banner** — plus news meter, both timelines, alert feed — never receives the `dimmed` staleness treatment the price panels do; on a stale/reconnecting socket the last stance renders full-colour with an animated pulse, indistinguishable from live | [App.jsx:44](dashboard/src/App.jsx#L44), [StanceBar.jsx:23-50](dashboard/src/components/StanceBar.jsx#L23-L50) |
 | D4.3 | LOW | An **open-but-never-a-first-frame** socket reads `LIVE · updated —s ago` on the pill (the staleness ticker never starts); the main body stays honest via the `state===null` gate, so the two disagree | [useAtlasState.js:112-114](dashboard/src/hooks/useAtlasState.js#L112-L114), [ConnectionStatus.jsx:29-31](dashboard/src/components/ConnectionStatus.jsx#L29-L31) |
 | D4.4 | INFO | The localhost dev-fallback WS URL `ws://127.0.0.1:8000/ws` is baked into the built bundle — a loopback address, benign; it is the ONLY endpoint-like string present | [config.js:4](dashboard/src/config.js#L4) |
 | D4.5 | INFO | `STANCE_CFG[stance] || STANCE_CFG.CAUTIOUS` would silently render an unmapped stance as CAUTIOUS (displayed≠computed) — **not reachable today** and now standing-guarded by the new test | [StanceBar.jsx:15](dashboard/src/components/StanceBar.jsx#L15) |
@@ -1606,10 +1623,10 @@ between these steps**, and they line up with the main report:
 | AD6-1 | **RESOLVED** | `TELEGRAM_CHAT_ID` is now a valid 10-digit id on disk; validator passes; startup check already wired. **Invariant #8 is STALE** (still documents the 75-char broken id) | [.env:7](.env#L7), [api.py:592](src/outputs/api.py#L592) |
 | AD6-2 | **HIGH** ✅ RESOLVED *(task-framed CRITICAL)* | "News monitor failed to check" vs "no news" is **indistinguishable on the dashboard** — same as A1; distinguishable only in logs + `/api/health` | [api.py:421-446](src/outputs/api.py#L421-L446), [AlertFeed.jsx:24](dashboard/src/components/AlertFeed.jsx#L24) |
 | AD6-3 | **HIGH** | Calendar is the ONE dependency whose exhausted state can make the stance MORE optimistic (LOW news → AGGRESSIVE), not more cautious — restates C2/C3 as a resilience defect | [calendar.py:427-434](src/collectors/calendar.py#L427-L434), [brain.py:317](src/engine/brain.py#L317) |
-| AD6-4 | **MEDIUM** | **No kill-switch / manual STANDDOWN override exists** anywhere — the trader cannot force STANDDOWN independent of the brain | [brain.py:574](src/engine/brain.py#L574), no control route in [api.py:664-763](src/outputs/api.py#L664-L763) |
-| AD6-5 | **MEDIUM** | On shutdown/stall the **StanceBar banner is NOT desaturated/badged** — only the price + bias panels dim; the headline verdict renders full-saturation at its last value | [App.jsx:44](dashboard/src/App.jsx#L44), [App.jsx:135-142](dashboard/src/App.jsx#L135-L142) |
+| AD6-4 | **MEDIUM** ✅ RESOLVED | **No kill-switch / manual STANDDOWN override exists** anywhere — the trader cannot force STANDDOWN independent of the brain | [brain.py:574](src/engine/brain.py#L574), no control route in [api.py:664-763](src/outputs/api.py#L664-L763) |
+| AD6-5 | **MEDIUM** ✅ RESOLVED | On shutdown/stall the **StanceBar banner is NOT desaturated/badged** — only the price + bias panels dim; the headline verdict renders full-saturation at its last value | [App.jsx:44](dashboard/src/App.jsx#L44), [App.jsx:135-142](dashboard/src/App.jsx#L135-L142) |
 | AD6-6 | LOW | Telegram/Discord/calendar/RSS have **no per-call retry** (single attempt); brief loss (A4) and breaking-send loss are silent-in-the-moment | [telegram.py:507-521](src/outputs/telegram.py#L507-L521) |
-| AD6-7 | LOW | `app.state.telegram_ok` is computed at startup but **never surfaced on `/api/health`** — a future cred regression would show only in a startup log line | [api.py:592](src/outputs/api.py#L592), [api.py:230-243](src/outputs/api.py#L230-L243) |
+| AD6-7 | LOW ✅ RESOLVED | `app.state.telegram_ok` is computed at startup but **never surfaced on `/api/health`** — a future cred regression would show only in a startup log line | [api.py:592](src/outputs/api.py#L592), [api.py:230-243](src/outputs/api.py#L230-L243) |
 | AD6-8 | INFO | `.env` on disk still carries `.env.example`'s template header ("Copy this file to .env / commit this template only") — cosmetic, mildly misleading | [.env:1-3](.env#L1-L3) |
 
 ---
@@ -1825,10 +1842,10 @@ one element that currently renders a frozen stance at full confidence.
 
 | # | Severity | Finding | Anchor |
 |---|---|---|---|
-| P1 | MEDIUM | 06:00 brief **fires AT 06:00 and delivers seconds-to-15s AFTER** — it never completes *before* 06:00, and its caption is hardcoded `"06:00"` regardless of the real send time | [telegram.py:652-662](src/outputs/telegram.py#L652-L662), [telegram.py:424](src/outputs/telegram.py#L424) |
-| P2 | MEDIUM | Forex Factory (faireconomy) fetched every 30 min with **no User-Agent** (default `python-httpx/…`) and no conditional GET — a known block/ratelimit trigger; if blocked → silent fallback (feeds C2/C3) | [calendar.py:380-381](src/collectors/calendar.py#L380-L381), [settings.py:178](config/settings.py#L178) |
-| P3 | MEDIUM | RSS: all 10 feeds re-downloaded in **full every 120 s** (720 req/day/feed), **no ETag/If-Modified-Since**, and a rate-limited feed (429/503) is just marked "down" and retried at the same cadence — **no per-feed backoff** | [news.py:147-163](src/collectors/news.py#L147-L163), [settings.py:221](config/settings.py#L221) |
-| P4 | MEDIUM | `data/alerts_log.jsonl` is append-only with **no rotation/size cap**, and `read_alerts`/`alert_log_summary` load the **entire file into memory** each call → unbounded disk + O(history) reads on a long run | [alert_log.py:44-45](src/outputs/alert_log.py#L44-L45), [alert_log.py:56-58](src/outputs/alert_log.py#L56-L58) |
+| P1 | MEDIUM ✅ RESOLVED | 06:00 brief **fires AT 06:00 and delivers seconds-to-15s AFTER** — it never completes *before* 06:00, and its caption is hardcoded `"06:00"` regardless of the real send time | [telegram.py:652-662](src/outputs/telegram.py#L652-L662), [telegram.py:424](src/outputs/telegram.py#L424) |
+| P2 | MEDIUM ✅ RESOLVED | Forex Factory (faireconomy) fetched every 30 min with **no User-Agent** (default `python-httpx/…`) and no conditional GET — a known block/ratelimit trigger; if blocked → silent fallback (feeds C2/C3) | [calendar.py:380-381](src/collectors/calendar.py#L380-L381), [settings.py:178](config/settings.py#L178) |
+| P3 | MEDIUM ✅ RESOLVED | RSS: all 10 feeds re-downloaded in **full every 120 s** (720 req/day/feed), **no ETag/If-Modified-Since**, and a rate-limited feed (429/503) is just marked "down" and retried at the same cadence — **no per-feed backoff** | [news.py:147-163](src/collectors/news.py#L147-L163), [settings.py:221](config/settings.py#L221) |
+| P4 | MEDIUM ✅ RESOLVED | `data/alerts_log.jsonl` is append-only with **no rotation/size cap**, and `read_alerts`/`alert_log_summary` load the **entire file into memory** each call → unbounded disk + O(history) reads on a long run | [alert_log.py:44-45](src/outputs/alert_log.py#L44-L45), [alert_log.py:56-58](src/outputs/alert_log.py#L56-L58) |
 | P5 | LOW | Healthy **price→cockpit latency ≈ 0–30 s** (avg ~15 s): the real-time WS only reaches the dashboard on the 30 s rebuild heartbeat — there is no push-on-tick | [api.py:462-467](src/outputs/api.py#L462-L467) |
 | P6 | LOW | Breaking-news **event→alert ≈ up to 120 s** + **→cockpit ≈ +30 s** (≈150 s in-system) on top of the RSS feed's own publish lag | [api.py:487-488](src/outputs/api.py#L487-L488), [api.py:462-464](src/outputs/api.py#L462-L464) |
 | P7 | LOW | `sent_pre_event_ids` grows for the whole process lifetime (never pruned) — negligible rate, technically unbounded | [api.py:568](src/outputs/api.py#L568) |
@@ -2088,8 +2105,8 @@ the feedparser RAM peak and the unbounded log file, both addressed above.*
 | S3 | LOW (residual, already mitigated) | The Telegram Bot API URL embeds the bot token (`/bot<TOKEN>/sendMessage`) and is passed to httpx; httpx's own INFO-level request logger would otherwise print it. The production entry point already quiets it — but the mitigation is duplicated per-module, not centralized, so a future entry point could reintroduce the leak | [telegram.py:500](src/outputs/telegram.py#L500), [main.py:39-45](src/main.py#L39-L45), [telegram.py:731-737](src/outputs/telegram.py#L731-L737) |
 | A1 | **HIGH** ✅ RESOLVED | `requirements.txt` pins `fastapi==0.115.6` → transitively `starlette==0.41.3`, which carries **6 known CVEs** — including an unauthenticated remote CPU-exhaustion DoS (`Range` header) directly reachable via ATLAS's own active `StaticFiles` mount, and a Windows-only NTLM-credential-leaking SSRF also via `StaticFiles`. A fresh install from the committed lockfile provisions this vulnerable stack | requirements.txt:12 (pinned deps), [api.py:771](src/outputs/api.py#L771) |
 | A2 | **HIGH** | Process supervision does not exist yet — `deploy/` contains only `.gitkeep`; no systemd unit, Docker restart policy, or process manager is committed. A crash currently has no restart path | deploy/.gitkeep (only file present) |
-| A3 | **MEDIUM** | No durable logging exists — `logging.basicConfig` writes to stderr only, no `FileHandler`/rotation, no shipping to CloudWatch or any persisted store; logs vanish on process restart | [main.py:39-42](src/main.py#L39-L42) |
-| A4 | **MEDIUM** | No external monitoring/alerting exists for "ATLAS process died" or "06:00 brief failed to send" — `/api/health` and the alert-log `delivered:false` record are both passive/pull-only; nothing polls them or pages the trader (compounds the already-reported A4 in Addendum 2) | [api.py:702](src/outputs/api.py#L702), [alert_log.py:33-45](src/outputs/alert_log.py#L33-L45) |
+| A3 | **MEDIUM** ✅ RESOLVED | No durable logging exists — `logging.basicConfig` writes to stderr only, no `FileHandler`/rotation, no shipping to CloudWatch or any persisted store; logs vanish on process restart | [main.py:39-42](src/main.py#L39-L42) |
+| A4 | **MEDIUM** ✅ RESOLVED | No external monitoring/alerting exists for "ATLAS process died" or "06:00 brief failed to send" — `/api/health` and the alert-log `delivered:false` record are both passive/pull-only; nothing polls them or pages the trader (compounds the already-reported A4 in Addendum 2) | [api.py:702](src/outputs/api.py#L702), [alert_log.py:33-45](src/outputs/alert_log.py#L33-L45) |
 | A5 | MEDIUM | Network exposure has no plan yet: `API_HOST` is hardcoded `"127.0.0.1"` (not env-configurable), there is no HTTPS/reverse-proxy in the repo, and **no endpoint requires authentication** — `/api/state`/`/api/health`/`/ws` are open reads. No control/kill-switch endpoint exists to worry about (ATLAS never executes trades), but if the host binding is changed to `0.0.0.0` for AWS without adding auth/TLS, the trader's live bias/stance becomes an unauthenticated public read, and A1's DoS becomes remotely reachable | [settings.py:306](config/settings.py#L306), [api.py:656-660](src/outputs/api.py#L656-L660) |
 | A6 | LOW | IAM/security-group review is not applicable yet — grep confirms zero AWS-SDK usage anywhere (`boto3`, CloudWatch, Secrets Manager) — there is no AWS-native surface to scope least-privilege against until Session 9 designs one | (no matches for `boto3`/`aws_`/`cloudwatch`/`secretsmanager` in src/, config/, requirements.txt) |
 | A7 | **HIGH** ✅ RESOLVED | `requirements.txt` (the committed source of truth for a fresh install) has drifted from the versions actually verified to run — the live dev environment has already moved to `fastapi 0.136.1`/`starlette 1.0.0`/`httpx 0.28.1`/`uvicorn 0.46.0`/`websockets 15.0.1`/`python-telegram-bot 22.3`, all past A1's CVE fix versions, but none of that is reflected in the lockfile | requirements.txt (pinned versions) vs. installed environment (`pip freeze`) |

@@ -11,6 +11,7 @@ export default function StanceBar({
   sessionQuality,
   nextEvent,
   nextEventMinutes,
+  dimmed = false,
 }) {
   const cfg = STANCE_CFG[stance] || STANCE_CFG.CAUTIOUS;
   const qualityColor = QUALITY_COLOR[sessionQuality] || C.muted;
@@ -30,11 +31,18 @@ export default function StanceBar({
         display: "flex",
         alignItems: "center",
         gap: 20,
-        boxShadow: `0 0 24px ${cfg.glow}`,
+        boxShadow: dimmed ? "none" : `0 0 24px ${cfg.glow}`,
         flexWrap: "wrap",
+        // Audit D4.2/AD6-5: the headline verdict — "the single most important readout"
+        // — must NOT render full-confidence when the feed is stale/reconnecting. When
+        // dimmed, desaturate + fade so a frozen stance visibly matches the desaturated
+        // price panels, and drop the glow so it doesn't look live.
+        filter: dimmed ? "grayscale(0.8)" : "none",
+        opacity: dimmed ? 0.6 : 1,
+        transition: "filter 0.3s ease, opacity 0.3s ease",
       }}
     >
-      {/* pulse dot */}
+      {/* pulse dot — the pulse animation freezes when dimmed (never a live-looking beat) */}
       <div style={{ position: "relative", width: 12, height: 12, flexShrink: 0 }}>
         <div style={{ width: 12, height: 12, borderRadius: "50%", background: cfg.color }} />
         <div
@@ -43,7 +51,7 @@ export default function StanceBar({
             inset: -4,
             borderRadius: "50%",
             background: cfg.color,
-            opacity: tick ? 0.3 : 0,
+            opacity: dimmed ? 0 : tick ? 0.3 : 0,
             transition: "opacity 0.6s ease",
           }}
         />
@@ -55,6 +63,11 @@ export default function StanceBar({
           <span style={{ fontSize: 18, fontWeight: 800, color: cfg.color, fontFamily: "monospace", letterSpacing: 3 }}>
             {cfg.label}
           </span>
+          {dimmed && (
+            <span style={{ fontSize: 9, color: C.amber, fontFamily: "monospace", letterSpacing: 1, fontWeight: 700 }}>
+              LAST KNOWN
+            </span>
+          )}
           <span style={{ fontSize: 10, color: C.muted, fontFamily: "monospace" }}>·</span>
           <span style={{ fontSize: 10, color: C.muted, fontFamily: "monospace" }}>
             {sessionName || "—"} Session

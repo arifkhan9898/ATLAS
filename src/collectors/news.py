@@ -44,6 +44,8 @@ from config.settings import (
     ALERT_SCORE_MIN,
     DHAKA_TZ,
     NEWS_DEDUP_TTL_MINUTES,
+    NEWS_FEED_BACKOFF_BASE_SECONDS,
+    NEWS_FEED_BACKOFF_MAX_SECONDS,
     NEWS_FEEDS,
     NEWS_FETCH_TIMEOUT,
     NEWS_MAX_AGE_MINUTES,
@@ -84,6 +86,42 @@ _recent_store: list[dict] = []
 # behavior (still returns [] on failure) — it only exposes which feed is down so the
 # health endpoint can report honestly (CLAUDE.md §11). "unknown" until first polled.
 _feed_status: dict[str, str] = {name: "unknown" for name, _url, _weight in NEWS_FEEDS}
+
+# ── Per-feed backoff (audit P3) — skip a repeatedly-failing feed for a growing
+# cooldown instead of hammering it every poll (429/503 → escalation → IP block).
+_feed_cooldown_until: dict[str, datetime] = {}   # name → don't-poll-before time
+_feed_fail_streak: dict[str, int] = {}           # name → consecutive failure count
+
+
+def _mark_feed_down(name: str, now: datetime) -> None:
+    """Record a feed failure: set status down + an escalating cooldown (P3)."""
+    _feed_status[name] = "down"
+    streak = _feed_fail_streak.get(name, 0) + 1
+    _feed_fail_streak[name] = streak
+    backoff = min(
+        NEWS_FEED_BACKOFF_BASE_SECONDS * (2 ** (streak - 1)),
+        NEWS_FEED_BACKOFF_MAX_SECONDS,
+    )
+    _feed_cooldown_until[name] = now + timedelta(seconds=backoff)
+
+
+def _mark_feed_ok(name: str) -> None:
+    """Record a feed success: clear the cooldown + reset the failure streak (P3)."""
+    _feed_status[name] = "ok"
+    _feed_fail_streak.pop(name, None)
+    _feed_cooldown_until.pop(name, None)
+
+
+def _feed_is_due(name: str, now: datetime) -> bool:
+    """True when a feed is not in its P3 cooldown (or has never failed)."""
+    until = _feed_cooldown_until.get(name)
+    return until is None or until <= now
+
+
+def _reset_feed_backoff() -> None:
+    """Clear all per-feed backoff state (test isolation seam)."""
+    _feed_cooldown_until.clear()
+    _feed_fail_streak.clear()
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -152,17 +190,17 @@ async def fetch_feed(name: str, url: str, weight: float) -> list[dict]:
             resp = await client.get(url)
         if resp.status_code != 200:
             logger.warning("news: feed %s returned HTTP %s — skipped", name, resp.status_code)
-            _feed_status[name] = "down"
+            _mark_feed_down(name, now)   # P3: status down + escalating cooldown
             return []
         parsed = feedparser.parse(resp.content)
     except Exception as exc:  # noqa: BLE001 — a dead feed must never sink the batch
         # %r so empty-str network exceptions (httpx timeouts stringify to "") still
         # name their type — otherwise this line ends bare at the colon.
         logger.warning("news: feed %s fetch failed: %r", name, exc)
-        _feed_status[name] = "down"
+        _mark_feed_down(name, now)       # P3: status down + escalating cooldown
         return []
 
-    _feed_status[name] = "ok"  # responded + parsed (0 entries is still a live feed)
+    _mark_feed_ok(name)  # responded + parsed (0 entries is still a live feed)
 
     entries: list[dict] = []
     for raw in getattr(parsed, "entries", []) or []:
@@ -217,8 +255,13 @@ async def poll_once(first_pass: bool) -> list[dict]:
     now = _now_dhaka()
     _prune_store(now)
 
+    # P3: skip feeds still in their failure cooldown (don't hammer a rate-limited host).
+    due = [(name, url, weight) for name, url, weight in NEWS_FEEDS if _feed_is_due(name, now)]
+    skipped = len(NEWS_FEEDS) - len(due)
+    if skipped:
+        logger.info("news: %d feed(s) skipped this cycle (backoff cooldown)", skipped)
     results = await asyncio.gather(
-        *[fetch_feed(name, url, weight) for name, url, weight in NEWS_FEEDS],
+        *[fetch_feed(name, url, weight) for name, url, weight in due],
         return_exceptions=True,
     )
     entries: list[dict] = []

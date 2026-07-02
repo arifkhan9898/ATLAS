@@ -17,9 +17,12 @@ DHAKA = timezone(timedelta(hours=6))
 UTC = timezone.utc
 
 # Reference calendar days with asserted weekdays (guard against a wrong date).
-WEEKDAY = date(2026, 6, 24)   # Wednesday
-SATURDAY = date(2026, 6, 27)  # Saturday
-SUNDAY = date(2026, 6, 28)    # Sunday
+# WINTER dates (outside the US-DST span Mar 8–Nov 1) so these window-mechanics tests
+# exercise the BASE (EST) SESSION_WINDOWS table they assert against. The EDT/summer
+# calibration (audit A2) is covered separately in tests/test_session_dst.py.
+WEEKDAY = date(2026, 1, 7)    # Wednesday (winter — base EST calibration)
+SATURDAY = date(2026, 1, 10)  # Saturday
+SUNDAY = date(2026, 1, 11)    # Sunday
 
 
 def test_reference_dates_have_expected_weekday():

@@ -53,3 +53,34 @@ def test_record_never_raises_on_bad_path(monkeypatch):
     # An unwritable path (embedded NUL) must be swallowed — record_alert never raises.
     monkeypatch.setattr(alert_log, "ALERT_LOG_PATH", "bad\x00/dir/x.jsonl")
     alert_log.record_alert({"type": "BREAKING", "delivered": True})   # must not raise
+
+
+# ── P4: size-cap rotation + bounded cross-rotation read ───────────────────────
+def test_log_rotates_at_size_cap_and_stays_bounded(tmp_path, monkeypatch):
+    p = tmp_path / "rot.jsonl"
+    monkeypatch.setattr(alert_log, "ALERT_LOG_PATH", str(p))
+    monkeypatch.setattr(alert_log, "ALERT_LOG_MAX_BYTES", 200)   # tiny cap → forces rotation
+
+    for i in range(40):
+        alert_log.record_alert({"type": "BREAKING", "delivered": True, "n": i})
+
+    # Disk is bounded: current + at most one .1 backup, each near the cap (+1 record).
+    assert p.exists()
+    assert p.stat().st_size <= 200 + 300           # cap + one over-cap record, generous
+    assert alert_log._backup_path(p).exists()      # exactly one rotation backup kept
+
+    # History survives across the rotation and the newest records are readable.
+    recent = alert_log.read_alerts(limit=3)
+    assert [r["n"] for r in recent] == [37, 38, 39]
+
+
+def test_read_spans_backup_then_current(tmp_path, monkeypatch):
+    p = tmp_path / "span.jsonl"
+    monkeypatch.setattr(alert_log, "ALERT_LOG_PATH", str(p))
+    monkeypatch.setattr(alert_log, "ALERT_LOG_MAX_BYTES", 120)
+
+    for i in range(6):
+        alert_log.record_alert({"type": "A", "delivered": True, "n": i})
+    ns = [r["n"] for r in alert_log.read_alerts()]
+    assert ns == sorted(ns)                         # oldest→newest, monotonic
+    assert ns[-1] == 5                              # newest present

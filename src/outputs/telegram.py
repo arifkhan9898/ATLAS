@@ -25,6 +25,7 @@ Run the live send + scheduler demo with:  python -m src.outputs.telegram
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timedelta
@@ -37,9 +38,12 @@ from src.collectors.calendar import (
     get_next_tier1_event,
 )
 from config.settings import (
+    BRIEF_RETRY_DELAY_SECONDS,
+    BRIEF_SEND_MAX_ATTEMPTS,
     BTC_SYMBOL,
     DHAKA_TZ,
     MORNING_BRIEF_HOUR,
+    MORNING_BRIEF_LEAD_MINUTES,
     MORNING_BRIEF_MINUTE,
     POST_EVENT_BLACKOUT_MINUTES,
     PRE_EVENT_WARNING_MINUTES,
@@ -421,7 +425,10 @@ def format_morning_brief(
     """
     when = _parse_dhaka(atlas_state["last_updated"])
     posture = derive_day_posture(todays_events)
-    brief_time = f"{MORNING_BRIEF_HOUR:02d}:{MORNING_BRIEF_MINUTE:02d}"
+    # Audit P1: stamp the ACTUAL build/send time (from the state), not a fixed "06:00" —
+    # so a misfire-grace late brief reads honestly (e.g. "06:41 — will evolve"). For a
+    # normal on-time send this is ~"06:00".
+    brief_time = f"{when:%H:%M}"
 
     btc = atlas_state.get("btc", {})
     xau = atlas_state.get("xau", {})
@@ -548,8 +555,24 @@ async def generate_and_send_brief(collector) -> bool:
     todays_events = get_events_for_day(now)
 
     text = format_morning_brief(state, day_schedule, todays_events)
-    tg_ok = await send_telegram_message(text, label="Morning Brief")
-    dc_ok = await send_discord_message(_html_to_plain(text))
+    plain = _html_to_plain(text)
+
+    # Audit A4: bounded retry on a TOTAL (both-channel) failure — a transient blip at
+    # 06:00 no longer silently loses the day's brief. Skip retries when the Telegram
+    # creds are structurally invalid AND we're relying on it (nothing to retry gains) —
+    # but a valid-cred transient failure gets BRIEF_SEND_MAX_ATTEMPTS tries.
+    creds_ok = validate_telegram_config()[0]
+    max_attempts = BRIEF_SEND_MAX_ATTEMPTS if creds_ok else 1
+    tg_ok = dc_ok = False
+    for attempt in range(max_attempts):
+        if attempt > 0:
+            logger.warning("Morning Brief: retry %d/%d after a failed send",
+                           attempt + 1, max_attempts)
+            await asyncio.sleep(BRIEF_RETRY_DELAY_SECONDS)
+        tg_ok = await send_telegram_message(text, label="Morning Brief")
+        dc_ok = await send_discord_message(plain)
+        if tg_ok or dc_ok:
+            break
     record_alert({
         "type": "MORNING_BRIEF",
         "delivered": tg_ok or dc_ok,
@@ -726,10 +749,14 @@ def schedule_morning_brief(collector, scheduler=None):
     tz = pytz.timezone(DHAKA_TZ)
     if scheduler is None:
         scheduler = AsyncIOScheduler(timezone=tz)
+    # Audit P1: fire MORNING_BRIEF_LEAD_MINUTES before the target so the brief lands BY
+    # 06:00 (it completes seconds after firing). Modular so a lead past midnight wraps.
+    _fire = (MORNING_BRIEF_HOUR * 60 + MORNING_BRIEF_MINUTE - MORNING_BRIEF_LEAD_MINUTES) % (24 * 60)
+    _fire_hour, _fire_minute = divmod(_fire, 60)
     scheduler.add_job(
         generate_and_send_brief,
         trigger=CronTrigger(
-            hour=MORNING_BRIEF_HOUR, minute=MORNING_BRIEF_MINUTE, timezone=tz
+            hour=_fire_hour, minute=_fire_minute, timezone=tz
         ),
         args=[collector],
         id="atlas_morning_brief",

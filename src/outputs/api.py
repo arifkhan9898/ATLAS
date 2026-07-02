@@ -45,12 +45,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config.settings import (
+    BIAS_STRONG,
     BREAKING_STANDDOWN_MINUTES,
     BTC_SYMBOL,
     CORS_ORIGINS,
     DHAKA_TZ,
+    FORCE_STANDDOWN_FILE,
     NEWS_FEED_WINDOW_MINUTES,
     NEWS_POLL_SECONDS,
+    POST_EVENT_BLACKOUT_MINUTES,
     SERVED_STATE_MAX_AGE_SECONDS,
     STARTUP_READY_TIMEOUT,
     STATE_REBUILD_SECONDS,
@@ -61,6 +64,7 @@ from src.collectors.calendar import (
     calendar_horizon_exhausted,
     get_calendar_source,
     get_events_for_day,
+    get_last_tier1_event,
     get_recent_released_events,
     refresh_calendar,
     schedule_calendar_refresh,
@@ -214,6 +218,7 @@ def assemble_health(
     dashboard_clients: int = 0,
     state_max_age_seconds: int | None = None,
     calendar_exhausted: bool = False,
+    telegram_ok: bool | None = None,
 ) -> dict:
     """Pure operational-truth snapshot consumed by GET /api/health (CLAUDE.md §11).
 
@@ -260,6 +265,10 @@ def assemble_health(
     else:
         state_stale = seconds_since_state_update > state_max_age_seconds
 
+    # AD6-7: a known-undeliverable Telegram (invalid creds) is a real operational
+    # degradation of the primary alert channel. None (unchecked, e.g. dev/test) does
+    # not degrade — only an explicit False does.
+    telegram_undeliverable = telegram_ok is False
     degraded = (
         btc_stale
         or xau_stale
@@ -267,6 +276,7 @@ def assemble_health(
         or any_feed_down
         or state_stale
         or calendar_exhausted
+        or telegram_undeliverable
     )
 
     return {
@@ -282,6 +292,7 @@ def assemble_health(
         "calendar_source": calendar_source,
         "calendar_exhausted": calendar_exhausted,
         "news_feeds": dict(news_feed_status),
+        "telegram_deliverable": telegram_ok,   # AD6-7: True / False / None (unchecked)
         "dashboard_clients": dashboard_clients,
         "now": now.isoformat(),
     }
@@ -422,6 +433,55 @@ def clamp_stance_for_breaking(
     return state
 
 
+def clamp_stance_for_post_release(
+    state: dict, minutes_since_last_tier1: int | None, blackout_minutes: int
+) -> dict:
+    """Cap the stance at CAUTIOUS in the blackout window right AFTER a Tier-1 release.
+
+    Audit M1: ``get_next_tier1_event`` is forward-only, so a JUST-released Tier-1 was
+    invisible to the stance — a clean GREEN window immediately post-print could read
+    AGGRESSIVE (the retail-noise whipsaw §8 warns against: "never trade the first 1-2
+    candles post-release"). This is the GENERAL post-release cool-off (H2 is the
+    specific SHOCK case). Escalate-only.
+    """
+    if (
+        minutes_since_last_tier1 is not None
+        and 0 <= minutes_since_last_tier1 <= blackout_minutes
+    ):
+        _raise_stance_floor(
+            state, "CAUTIOUS",
+            f"Tier-1 released {minutes_since_last_tier1}m ago — post-release blackout, "
+            "wait for the 3rd candle",
+        )
+    return state
+
+
+def clamp_stance_for_xau_only(
+    state: dict, btc_strength: int, xau_strength: int, bias_strong: int
+) -> dict:
+    """Never let an XAU-only strong bias be the SOLE AGGRESSIVE trigger (audit M2).
+
+    PAXG is a gold PROXY that can de-peg / carry a premium (thin-tape imbalance, a
+    level shift while spot gold is flat) — a smooth premium move reads as a real
+    price move on the price-based bias signals and alone could unlock rule-6
+    AGGRESSIVE. With no spot-gold reference feed (v1 constraint), the conservative fix
+    is to require BTC concurrence: an AGGRESSIVE reached on XAU strength while BTC is
+    NOT strong is downgraded to CAUTIOUS. Graceful — BTC-driven / dual-asset
+    AGGRESSIVE is untouched. Escalate-only.
+    """
+    if (
+        state.get("stance") == "AGGRESSIVE"
+        and xau_strength > bias_strong
+        and btc_strength <= bias_strong
+    ):
+        _raise_stance_floor(
+            state, "CAUTIOUS",
+            "XAU-only strong bias on a proxy (PAXG) — needs BTC concurrence for "
+            "AGGRESSIVE (possible de-peg/premium), trade cautiously",
+        )
+    return state
+
+
 def clamp_stance_for_surprise(state: dict, reactions: list[dict]) -> dict:
     """A released Tier-1 SHOCK surprise must not sit beside an AGGRESSIVE stance.
 
@@ -435,6 +495,23 @@ def clamp_stance_for_surprise(state: dict, reactions: list[dict]) -> dict:
         _raise_stance_floor(
             state, "CAUTIOUS",
             "Tier-1 SHOCK surprise just released — post-print whipsaw, trade cautiously",
+        )
+    return state
+
+
+def clamp_stance_for_override(state: dict, force_standdown: bool) -> dict:
+    """Operator kill-switch (audit AD6-4): force STANDDOWN when the sentinel is active.
+
+    ATLAS had no way for the trader to force a stand-down independent of the brain
+    (a gut call, a broker outage, a headline the RSS set missed). This clamps the
+    stance to STANDDOWN when the ``FORCE_STANDDOWN_FILE`` sentinel exists — read every
+    rebuild, so it toggles live with no restart. Escalate-only (STANDDOWN is the top),
+    so it can only ADD caution. ATLAS never trades (§2): this is advisory-only.
+    """
+    if force_standdown:
+        _raise_stance_floor(
+            state, "STANDDOWN",
+            "Manual STANDDOWN override active (operator kill-switch) — stand aside",
         )
     return state
 
@@ -586,6 +663,18 @@ async def wait_for_collector_ready(
 # ═════════════════════════════════════════════════════════════════════════════
 # LAYER B — orchestration: the rebuild heartbeat + the background loops
 # ═════════════════════════════════════════════════════════════════════════════
+def _force_standdown_active() -> bool:
+    """True when the operator kill-switch sentinel file exists (audit AD6-4).
+
+    Read each rebuild; failure-isolated (a stat error is treated as "not forced" so a
+    filesystem hiccup can never wedge the loop).
+    """
+    try:
+        return Path(FORCE_STANDDOWN_FILE).exists()
+    except Exception:  # noqa: BLE001 — a stat failure must not break the rebuild
+        return False
+
+
 def _build_current_state(app: FastAPI) -> dict:
     """Build ONE complete AtlasState from the live collectors + breaking-news feed.
 
@@ -644,6 +733,22 @@ def _build_current_state(app: FastAPI) -> dict:
 
     # ── H2: a released Tier-1 SHOCK caps the stance at CAUTIOUS (post-print whipsaw). ──
     state = clamp_stance_for_surprise(state, reactions)
+
+    # ── M1: general post-release blackout — a JUST-released Tier-1 (even without a
+    #        computed surprise) caps the stance at CAUTIOUS through the retail-noise
+    #        window. M2: PAXG is a proxy — an XAU-only strong bias can't alone be
+    #        AGGRESSIVE (require BTC concurrence). Both escalate-only. ──
+    state = clamp_stance_for_post_release(
+        state, get_last_tier1_event(now)[1], POST_EVENT_BLACKOUT_MINUTES
+    )
+    state = clamp_stance_for_xau_only(
+        state, state.get("btc_bias_strength", 0), state.get("xau_bias_strength", 0),
+        BIAS_STRONG,
+    )
+
+    # ── AD6-4: operator kill-switch — the sentinel file forces STANDDOWN (read live,
+    #        toggles with no restart). Applied LAST so it can override any verdict. ──
+    state = clamp_stance_for_override(state, _force_standdown_active())
 
     # ── A1 / AD6-2 / D4.1: per-source health onto the state so the COCKPIT (which reads
     #        only the WS AtlasState, never /api/health) can show a fallback calendar /
@@ -962,6 +1067,7 @@ def create_app() -> FastAPI:
             dashboard_clients=app_state.manager.client_count,
             state_max_age_seconds=SERVED_STATE_MAX_AGE_SECONDS,   # C1: flag a wedged loop
             calendar_exhausted=calendar_horizon_exhausted(_now_dhaka()),  # C2
+            telegram_ok=getattr(app_state, "telegram_ok", None),  # AD6-7
         )
         return JSONResponse(content=health)
 
