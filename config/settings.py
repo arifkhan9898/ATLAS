@@ -61,6 +61,11 @@ NEWS_MEDIUM_MINUTES = 240   # Tier 1 within this many minutes  → news_risk_lev
                             # (beyond this, and Tier 1 only this session, risk is LOW)
 PRE_EVENT_WARNING_MINUTES = 45  # fire the §9 Type B Pre-Event Warning once a Tier 1 event
                                 # is within this many minutes (Telegram + Discord)
+BREAKING_STANDDOWN_MINUTES = 60  # audit H1: a live breaking alert seen within this many
+                                 # minutes moves the STANCE (not just the alert feed) —
+                                 # score-5 → STANDDOWN, score-4 → at least CAUTIOUS. Shorter
+                                 # than the 180m display window so a stale headline doesn't
+                                 # pin the desk; long enough to cover a live catalyst.
 
 # ── Bias thresholds (CLAUDE.md §5) ───────────────────────────────────────────
 BIAS_STRONG = 60           # bias_strength strictly above this = strong/actionable lean

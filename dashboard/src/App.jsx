@@ -9,6 +9,7 @@ import NewsRiskMeter from "./components/NewsRiskMeter.jsx";
 import SessionTimeline from "./components/SessionTimeline.jsx";
 import EventTimeline from "./components/EventTimeline.jsx";
 import AlertFeed from "./components/AlertFeed.jsx";
+import SourceHealth from "./components/SourceHealth.jsx";
 
 // Live Dhaka clock (display tz is always Asia/Dhaka — CLAUDE.md §2).
 function useDhakaTime() {
@@ -140,6 +141,11 @@ export default function App() {
             nextEvent={state.next_event_name}
             nextEventMinutes={state.next_event_minutes}
           />
+
+          {/* Per-source health — calendar / news feeds / Telegram deliverability
+              (audit A1/AD6-2/D4.1): make a fallback calendar, feeds-down, or an
+              undeliverable Telegram visible where the trader actually looks. */}
+          <SourceHealth health={state.source_health} />
 
           {/* Asset Panels + News Risk */}
           <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>

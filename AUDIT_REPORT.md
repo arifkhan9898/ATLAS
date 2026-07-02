@@ -37,8 +37,8 @@ AGGRESSIVE can sit directly beside a live DANGER alert.
 | 1 | **CRITICAL** ✅ RESOLVED | Frozen rebuild loop serves a stale AtlasState; `/api/state` gates only on `None` and `/api/health` reports "ok" | [api.py:686](src/outputs/api.py#L686), [api.py:210](src/outputs/api.py#L210) |
 | 2 | **CRITICAL** ✅ RESOLVED | Calendar exhausts after 2026-12-23; if the live feed is also thin/down → `(None,None)` → news LOW → AGGRESSIVE into an unlisted Tier-1 | [events_2026.py:122](config/events_2026.py#L122) |
 | 3 | **CRITICAL** ✅ RESOLVED | `merge_calendars` silently drops the current week's hardcoded Tier-1 whenever the live feed is present-but-Tier-1-incomplete (sanity gate counts rows, not Tier-1 coverage) | [calendar.py:337-340](src/collectors/calendar.py#L337-L340) |
-| 4 | **HIGH** | Breaking news (score-5 DANGER) never downgrades the stance — AGGRESSIVE can coexist with a live DANGER breaking alert | [api.py:415-417](src/outputs/api.py#L415-L417) |
-| 5 | **HIGH** | A released Tier-1 SHOCK surprise never downgrades the stance — AGGRESSIVE during the post-print dump | [api.py:437-443](src/outputs/api.py#L437-L443) |
+| 4 | **HIGH** ✅ RESOLVED | Breaking news (score-5 DANGER) never downgrades the stance — AGGRESSIVE can coexist with a live DANGER breaking alert | [api.py:415-417](src/outputs/api.py#L415-L417) |
+| 5 | **HIGH** ✅ RESOLVED | A released Tier-1 SHOCK surprise never downgrades the stance — AGGRESSIVE during the post-print dump | [api.py:437-443](src/outputs/api.py#L437-L443) |
 | 6 | MEDIUM | Post-release blackout not enforced on the stance — just-released Tier-1 is invisible to `decide_stance` | [calendar.py:484](src/collectors/calendar.py#L484) |
 | 7 | MEDIUM | PAXG de-peg / premium from spot gold moves bias/stance with zero de-peg detection | [brain.py:182-191](src/engine/brain.py#L182-L191) |
 | 8 | MEDIUM | Thin/partial REST seed → `is_stale=False` + mislabeled `change_24h` → possible manufactured strong bias reaching AGGRESSIVE | [prices.py:471-478](src/collectors/prices.py#L471-L478) |
@@ -50,6 +50,26 @@ AGGRESSIVE can sit directly beside a live DANGER alert.
 | 14 | LOW | Rule 6 keys on `max(strength)` with no directional-agreement check — conflicting strong biases still read AGGRESSIVE "both strong" | [brain.py:362-376](src/engine/brain.py#L362-L376) |
 | 15 | LOW | Missing RSS timestamp defaults to `now` (treated fresh) — safe direction, minor over-alert risk | [news.py:124-125](src/collectors/news.py#L124-L125) |
 | 16 | INFO | Live feed emits extra Tier-1 FOMC-day rows / Tier-3 asymmetry — divergence is conservative-only | [calendar.py:216](src/collectors/calendar.py#L216) |
+
+---
+
+> ## ✅ RESOLUTION STATUS (2026-07-02)
+> Authorized fix pass over this report, strict severity order.
+> - **CRITICAL** (C1, C2, C3) + the TELEGRAM_CHAT_ID bug — **all RESOLVED**
+>   (2026-07-01). Full suite 531 → 556.
+> - **HIGH tier — all RESOLVED** (2026-07-02): **H1/H2** (breaking + surprise stance
+>   clamps), **LC1** (stance-change push, escalation-only), **A1 / AD6-2 / D4.1**
+>   (per-source health attached to AtlasState + a `SourceHealth` cockpit row), **LC3**
+>   (detected-but-undelivered breaking now surfaced, marked), **Addendum-8 A1/A7**
+>   (`requirements.txt` re-pinned to the CVE-fixed, verified-installed stack;
+>   `starlette` pinned explicitly). Full suite 556 → 587, coverage 83%. brain.py stayed
+>   pure — every stance clamp lives in the orchestrator.
+> - **MEDIUM / LOW / INFO** — pending (gated for review). Deferred residuals noted
+>   inline: M4 (static-calendar auto-refresh), AD6-7 (`telegram_ok` on /api/health),
+>   A8/A9 (dev-deps split / dotenv bump), D4.2/AD6-5 (StanceBar desaturation), and the
+>   pre-Session-9 deploy items (A2–A5) which are not defects in shipped code.
+> - **One manual step** stands open regardless of tier: a real Telegram send to confirm
+>   the bot is `/start`-ed (shape-valid ≠ delivered).
 
 ---
 
@@ -220,6 +240,17 @@ Tier-1s), or gate the merge on Tier-1 presence rather than raw event count.
 
 ### H1 — Breaking news never downgrades the stance (AGGRESSIVE beside a DANGER alert)
 
+> **✅ RESOLVED — 2026-07-02 (HIGH-tier fix pass).** A live breaking alert now moves
+> the stance, not just the feed. New pure `api.clamp_stance_for_breaking(state,
+> breaking_items, now, standdown_minutes)` (applied in `_build_current_state`, brain.py
+> untouched) via a shared `_raise_stance_floor` (escalate-only): a **score-5 DANGER →
+> STANDDOWN** (+ `standdown_active`/`standdown_reason`), a **score-4 WARNING → at least
+> CAUTIOUS**. New `BREAKING_STANDDOWN_MINUTES = 60` decouples the stance cool-off from
+> the 180-min display window. Detection (not delivery) drives it, so a hacked-exchange
+> headline stands the desk down even if both push channels were down (composes with
+> LC3). Test: `tests/test_stance_clamps_high.py` incl. an end-to-end
+> `_build_current_state` → STANDDOWN on a live 5/5. Full suite 556 → 571.
+
 `build_atlas_state` receives only `now + two price snapshots`
 ([brain.py:502-508](src/engine/brain.py#L502-L508)); `decide_stance` has no
 breaking-news parameter ([brain.py:293-300](src/engine/brain.py#L293-L300)). In the
@@ -246,6 +277,14 @@ clamp in `_build_current_state` that caps stance at CAUTIOUS/STANDDOWN (and sets
 exists. Keep `brain.py` pure by doing the clamp in the orchestrator.
 
 ### H2 — Released Tier-1 SHOCK surprise never downgrades the stance
+
+> **✅ RESOLVED — 2026-07-02 (HIGH-tier fix pass).** New pure
+> `api.clamp_stance_for_surprise(state, reactions)` (in `_build_current_state`, after
+> the reactions are computed): if any recent reaction is `level == "SHOCK"`, cap the
+> stance at CAUTIOUS (post-print whipsaw — §8 "never trade the first 1-2 candles").
+> Gated on SHOCK only; INLINE is already filtered by the caller (L8), and BEAT/STRONG
+> stay advisory. Escalate-only via the shared `_raise_stance_floor`, so it never lowers
+> a STANDDOWN. Test: `tests/test_stance_clamps_high.py`. Full suite 556 → 571.
 
 Same structural gap for the surprise layer. `_build_current_state` computes
 `event_reaction` reactions *after* the stance is fixed
@@ -651,7 +690,7 @@ Two acceptable-but-present literal-offset spots, neither a scheduler/display spl
 
 | # | Severity | Finding | Anchor |
 |---|---|---|---|
-| A1 | **HIGH** | Total RSS outage is **invisible on the dashboard** — "couldn't check for news" renders identically to "no breaking news". The honest signal exists only in `/api/health` + logs, which the cockpit never reads | [api.py:415-417](src/outputs/api.py#L415-L417), dashboard has no `/api/health` consumer |
+| A1 | **HIGH** ✅ RESOLVED | Total RSS outage is **invisible on the dashboard** — "couldn't check for news" renders identically to "no breaking news". The honest signal exists only in `/api/health` + logs, which the cockpit never reads | [api.py:415-417](src/outputs/api.py#L415-L417), dashboard has no `/api/health` consumer |
 | A2 | **MEDIUM** | Session-quality windows are **fixed Dhaka clock bands** and do NOT track London/NY DST — GREEN windows drift ~1h vs the real sessions for ~half the year | [settings.py:38-49](config/settings.py#L38-L49), [session.py:90-96](src/engine/session.py#L90-L96) |
 | A3 | **MEDIUM** | WS-down-but-REST-up masks tick-stream death: each reconnect re-seed bumps `last_message_time`, so `is_stale` stays False through early backoff and only flickers true after backoff reaches the 60s cap (> 45s `STALE_SECONDS`) | [prices.py:437-478](src/collectors/prices.py#L437-L478), [prices.py:577-579](src/collectors/prices.py#L577-L579) |
 | A4 | **MEDIUM** | 06:00 brief has **no retry/queue** and no proactive failure surface — a transient outage at 06:00 (both channels) loses the brief for the day; only `delivered:false` in the JSONL log + a WARNING record it | [telegram.py:462-469](src/outputs/telegram.py#L462-L469), [telegram.py:572](src/outputs/telegram.py#L572) |
@@ -1007,7 +1046,7 @@ the gaps are closed.
 
 | # | Severity | Finding | Anchor |
 |---|---|---|---|
-| D4.1 | **HIGH** | The dashboard has a per-source freshness indicator for the **price feed only**. Calendar source (live/fallback), news-feed health, and **Telegram deliverability** are absent from `AtlasState` and never rendered — a green "LIVE" pill masks a fallback calendar / all-feeds-down / undeliverable Telegram | [api.py:585-619](src/outputs/api.py#L585-L619), [App.jsx:102-182](dashboard/src/App.jsx#L102-L182) |
+| D4.1 | **HIGH** ✅ RESOLVED | The dashboard has a per-source freshness indicator for the **price feed only**. Calendar source (live/fallback), news-feed health, and **Telegram deliverability** are absent from `AtlasState` and never rendered — a green "LIVE" pill masks a fallback calendar / all-feeds-down / undeliverable Telegram | [api.py:585-619](src/outputs/api.py#L585-L619), [App.jsx:102-182](dashboard/src/App.jsx#L102-L182) |
 | D4.2 | **MEDIUM** | The headline **stance banner** — plus news meter, both timelines, alert feed — never receives the `dimmed` staleness treatment the price panels do; on a stale/reconnecting socket the last stance renders full-colour with an animated pulse, indistinguishable from live | [App.jsx:44](dashboard/src/App.jsx#L44), [StanceBar.jsx:23-50](dashboard/src/components/StanceBar.jsx#L23-L50) |
 | D4.3 | LOW | An **open-but-never-a-first-frame** socket reads `LIVE · updated —s ago` on the pill (the staleness ticker never starts); the main body stays honest via the `state===null` gate, so the two disagree | [useAtlasState.js:112-114](dashboard/src/hooks/useAtlasState.js#L112-L114), [ConnectionStatus.jsx:29-31](dashboard/src/components/ConnectionStatus.jsx#L29-L31) |
 | D4.4 | INFO | The localhost dev-fallback WS URL `ws://127.0.0.1:8000/ws` is baked into the built bundle — a loopback address, benign; it is the ONLY endpoint-like string present | [config.js:4](dashboard/src/config.js#L4) |
@@ -1500,9 +1539,9 @@ bug but the **calendar horizon running out (C2/C3, CRITICAL)** as the days advan
 
 | # | Severity | Finding | Anchor |
 |---|---|---|---|
-| LC1 | **HIGH** | A **stance change is never pushed** to any channel — only Type A/B/C events are. A CAUTIOUS→STANDDOWN transition from session-RED (rule 2), ATR spike (rule 4), or stale data (rule 5) fires no Telegram/Discord alert; the trader learns of it only by watching the dashboard (or in the server WARNING log). Only the *news-driven* standdown is independently pushed (Type B, Tier-1 ≤45 min). | [api.py:451-474](src/outputs/api.py#L451-L474), [brain.py:578-580](src/engine/brain.py#L578-L580) |
+| LC1 | **HIGH** ✅ RESOLVED | A **stance change is never pushed** to any channel — only Type A/B/C events are. A CAUTIOUS→STANDDOWN transition from session-RED (rule 2), ATR spike (rule 4), or stale data (rule 5) fires no Telegram/Discord alert; the trader learns of it only by watching the dashboard (or in the server WARNING log). Only the *news-driven* standdown is independently pushed (Type B, Tier-1 ≤45 min). | [api.py:451-474](src/outputs/api.py#L451-L474), [brain.py:578-580](src/engine/brain.py#L578-L580) |
 | LC2 | MEDIUM | **No event-driven recheck exists** — the stance is recomputed *only* on the fixed 30s heartbeat. A Tier-1 crossing 30/45/90 min, or a session-window flip, is reflected up to `STATE_REBUILD_SECONDS` late; if the heartbeat is wedged (C1) it is never reflected. Mostly a mental-model correction; the wedge case is C1. | [api.py:462-464](src/outputs/api.py#L462-L464) |
-| LC3 | **HIGH** | **Detected-but-undelivered breaking news is invisible on the dashboard too.** `dispatched` is set from the real send result and `get_recent_alerts` shows only `dispatched=True`, so a score-≥4 event that fails both channels is neither pushed nor shown — only logged/JSONL'd. With Telegram a permanent no-op under invariant #8, the cockpit breaking feed depends entirely on Discord. | [news.py:271](src/collectors/news.py#L271), [news.py:396-399](src/collectors/news.py#L396-L399), [api.py:420-421](src/outputs/api.py#L420-L421) |
+| LC3 | **HIGH** ✅ RESOLVED | **Detected-but-undelivered breaking news is invisible on the dashboard too.** `dispatched` is set from the real send result and `get_recent_alerts` shows only `dispatched=True`, so a score-≥4 event that fails both channels is neither pushed nor shown — only logged/JSONL'd. With Telegram a permanent no-op under invariant #8, the cockpit breaking feed depends entirely on Discord. | [news.py:271](src/collectors/news.py#L271), [news.py:396-399](src/collectors/news.py#L396-L399), [api.py:420-421](src/outputs/api.py#L420-L421) |
 | LC4 | LOW | **The 06:00 brief is a separate build from the dashboard** — `generate_and_send_brief` calls `build_atlas_state` directly and never touches `holder`, so it omits the api-side merges (breaking/surprise/enrichment) and "the dashboard reflects the brief" is coupling that doesn't exist. They agree only by reading the same collectors seconds apart. | [telegram.py:534-558](src/outputs/telegram.py#L534-L558) |
 | LC5 | LOW | **`sent_pre_event_ids` is never pruned or rolled** — add-only for the process lifetime. Correct for next-day warnings (date-unique ids) but a slow unbounded set; sibling to A6 (restart re-warns). | [api.py:568](src/outputs/api.py#L568), [telegram.py:624](src/outputs/telegram.py#L624) |
 
@@ -1565,7 +1604,7 @@ between these steps**, and they line up with the main report:
 | # | Severity | Finding | Anchor |
 |---|---|---|---|
 | AD6-1 | **RESOLVED** | `TELEGRAM_CHAT_ID` is now a valid 10-digit id on disk; validator passes; startup check already wired. **Invariant #8 is STALE** (still documents the 75-char broken id) | [.env:7](.env#L7), [api.py:592](src/outputs/api.py#L592) |
-| AD6-2 | **HIGH** *(task-framed CRITICAL)* | "News monitor failed to check" vs "no news" is **indistinguishable on the dashboard** — same as A1; distinguishable only in logs + `/api/health` | [api.py:421-446](src/outputs/api.py#L421-L446), [AlertFeed.jsx:24](dashboard/src/components/AlertFeed.jsx#L24) |
+| AD6-2 | **HIGH** ✅ RESOLVED *(task-framed CRITICAL)* | "News monitor failed to check" vs "no news" is **indistinguishable on the dashboard** — same as A1; distinguishable only in logs + `/api/health` | [api.py:421-446](src/outputs/api.py#L421-L446), [AlertFeed.jsx:24](dashboard/src/components/AlertFeed.jsx#L24) |
 | AD6-3 | **HIGH** | Calendar is the ONE dependency whose exhausted state can make the stance MORE optimistic (LOW news → AGGRESSIVE), not more cautious — restates C2/C3 as a resilience defect | [calendar.py:427-434](src/collectors/calendar.py#L427-L434), [brain.py:317](src/engine/brain.py#L317) |
 | AD6-4 | **MEDIUM** | **No kill-switch / manual STANDDOWN override exists** anywhere — the trader cannot force STANDDOWN independent of the brain | [brain.py:574](src/engine/brain.py#L574), no control route in [api.py:664-763](src/outputs/api.py#L664-L763) |
 | AD6-5 | **MEDIUM** | On shutdown/stall the **StanceBar banner is NOT desaturated/badged** — only the price + bias panels dim; the headline verdict renders full-saturation at its last value | [App.jsx:44](dashboard/src/App.jsx#L44), [App.jsx:135-142](dashboard/src/App.jsx#L135-L142) |
@@ -2047,13 +2086,13 @@ the feedparser RAM peak and the unbounded log file, both addressed above.*
 | S1 | **CONFIRMED SOUND** | Secrets load only via `os.getenv` (through `python-dotenv`), `.env` is gitignored and was never committed (verified against full git history) | [settings.py:24](config/settings.py#L24), [settings.py:365-374](config/settings.py#L365-L374), [.gitignore:2](.gitignore#L2) |
 | S2 | **CONFIRMED SOUND** | Token/chat-id/webhook are never logged by value — only presence/shape/char-count; `/api/state`, `/api/health`, and the dashboard bundle carry no secret fields | [telegram.py:143-165](src/outputs/telegram.py#L143-L165), [api.py:185-230](src/outputs/api.py#L185-L230) |
 | S3 | LOW (residual, already mitigated) | The Telegram Bot API URL embeds the bot token (`/bot<TOKEN>/sendMessage`) and is passed to httpx; httpx's own INFO-level request logger would otherwise print it. The production entry point already quiets it — but the mitigation is duplicated per-module, not centralized, so a future entry point could reintroduce the leak | [telegram.py:500](src/outputs/telegram.py#L500), [main.py:39-45](src/main.py#L39-L45), [telegram.py:731-737](src/outputs/telegram.py#L731-L737) |
-| A1 | **HIGH** | `requirements.txt` pins `fastapi==0.115.6` → transitively `starlette==0.41.3`, which carries **6 known CVEs** — including an unauthenticated remote CPU-exhaustion DoS (`Range` header) directly reachable via ATLAS's own active `StaticFiles` mount, and a Windows-only NTLM-credential-leaking SSRF also via `StaticFiles`. A fresh install from the committed lockfile provisions this vulnerable stack | requirements.txt:12 (pinned deps), [api.py:771](src/outputs/api.py#L771) |
+| A1 | **HIGH** ✅ RESOLVED | `requirements.txt` pins `fastapi==0.115.6` → transitively `starlette==0.41.3`, which carries **6 known CVEs** — including an unauthenticated remote CPU-exhaustion DoS (`Range` header) directly reachable via ATLAS's own active `StaticFiles` mount, and a Windows-only NTLM-credential-leaking SSRF also via `StaticFiles`. A fresh install from the committed lockfile provisions this vulnerable stack | requirements.txt:12 (pinned deps), [api.py:771](src/outputs/api.py#L771) |
 | A2 | **HIGH** | Process supervision does not exist yet — `deploy/` contains only `.gitkeep`; no systemd unit, Docker restart policy, or process manager is committed. A crash currently has no restart path | deploy/.gitkeep (only file present) |
 | A3 | **MEDIUM** | No durable logging exists — `logging.basicConfig` writes to stderr only, no `FileHandler`/rotation, no shipping to CloudWatch or any persisted store; logs vanish on process restart | [main.py:39-42](src/main.py#L39-L42) |
 | A4 | **MEDIUM** | No external monitoring/alerting exists for "ATLAS process died" or "06:00 brief failed to send" — `/api/health` and the alert-log `delivered:false` record are both passive/pull-only; nothing polls them or pages the trader (compounds the already-reported A4 in Addendum 2) | [api.py:702](src/outputs/api.py#L702), [alert_log.py:33-45](src/outputs/alert_log.py#L33-L45) |
 | A5 | MEDIUM | Network exposure has no plan yet: `API_HOST` is hardcoded `"127.0.0.1"` (not env-configurable), there is no HTTPS/reverse-proxy in the repo, and **no endpoint requires authentication** — `/api/state`/`/api/health`/`/ws` are open reads. No control/kill-switch endpoint exists to worry about (ATLAS never executes trades), but if the host binding is changed to `0.0.0.0` for AWS without adding auth/TLS, the trader's live bias/stance becomes an unauthenticated public read, and A1's DoS becomes remotely reachable | [settings.py:306](config/settings.py#L306), [api.py:656-660](src/outputs/api.py#L656-L660) |
 | A6 | LOW | IAM/security-group review is not applicable yet — grep confirms zero AWS-SDK usage anywhere (`boto3`, CloudWatch, Secrets Manager) — there is no AWS-native surface to scope least-privilege against until Session 9 designs one | (no matches for `boto3`/`aws_`/`cloudwatch`/`secretsmanager` in src/, config/, requirements.txt) |
-| A7 | **HIGH** | `requirements.txt` (the committed source of truth for a fresh install) has drifted from the versions actually verified to run — the live dev environment has already moved to `fastapi 0.136.1`/`starlette 1.0.0`/`httpx 0.28.1`/`uvicorn 0.46.0`/`websockets 15.0.1`/`python-telegram-bot 22.3`, all past A1's CVE fix versions, but none of that is reflected in the lockfile | requirements.txt (pinned versions) vs. installed environment (`pip freeze`) |
+| A7 | **HIGH** ✅ RESOLVED | `requirements.txt` (the committed source of truth for a fresh install) has drifted from the versions actually verified to run — the live dev environment has already moved to `fastapi 0.136.1`/`starlette 1.0.0`/`httpx 0.28.1`/`uvicorn 0.46.0`/`websockets 15.0.1`/`python-telegram-bot 22.3`, all past A1's CVE fix versions, but none of that is reflected in the lockfile | requirements.txt (pinned versions) vs. installed environment (`pip freeze`) |
 | A8 | LOW | `pytest==8.3.4` (CVE-2025-71176, local `/tmp` race on UNIX) ships in the **same** `requirements.txt` as production runtime deps rather than a separate dev-only requirements file, so a production install unnecessarily inherits a test-framework CVE it never exercises | [requirements.txt:28](requirements.txt#L28) |
 | A9 | LOW | `python-dotenv==1.0.1` carries CVE-2026-28684 (symlink-follow overwrite in `set_key()`/`unset_key()`), but grep confirms ATLAS never calls either function — read-only `load_dotenv()` usage is unaffected. Low practical relevance; cheap to bump to 1.2.2+ regardless | [settings.py:24](config/settings.py#L24) (grep: no `set_key`/`unset_key` call sites) |
 | A10 | LOW | No rollback plan exists — no CI/CD, no git tags/releases, no `.github/workflows`, no versioned deploy artifact. A bad Session-9 deploy would have to be rolled back by manually finding and re-checking-out a prior commit SHA | (no `.github/` directory; `git tag` returns empty) |

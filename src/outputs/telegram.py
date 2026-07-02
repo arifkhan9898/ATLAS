@@ -632,6 +632,83 @@ async def check_and_send_pre_event(sent_ids: set) -> bool:
     return tg_ok or dc_ok
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# Stance-Change Alert (§ audit LC1) — push when the desk should stand down/reduce
+# ═════════════════════════════════════════════════════════════════════════════
+# Only three things were ever pushed (Type A brief, Type B pre-event, Type C
+# breaking); a STANCE change itself — CAUTIOUS→STANDDOWN from a session-RED / ATR
+# spike / stale feed — fired NO alert, so a trader not watching the cockpit was
+# never told to stand down. This closes that gap. Escalation-only, to avoid
+# "resumed trading" + threshold-flap spam (a de-escalation is visible on the
+# dashboard; the SAFETY-relevant direction is what gets pushed).
+_STANCE_ESCALATION_RANK = {"AGGRESSIVE": 0, "CAUTIOUS": 1, "STANDDOWN": 2}
+_STANCE_EMOJI = {"AGGRESSIVE": "🟢", "CAUTIOUS": "⚠️", "STANDDOWN": "🛑"}
+
+
+def should_push_stance_change(old: str | None, new: str | None) -> bool:
+    """True only on an ESCALATION toward caution (conservatism rank increases).
+
+    Skips the first cycle (``old`` None), a no-change, and de-escalations — so the
+    desk is actively told when it should stand down / reduce, without spamming on the
+    all-clear or on a borderline flap. Pure.
+    """
+    if old is None or new is None or old == new:
+        return False
+    return _STANCE_ESCALATION_RANK.get(new, 0) > _STANCE_ESCALATION_RANK.get(old, 0)
+
+
+def format_stance_change(old: str, new: str, state: dict) -> str:
+    """Render the stance-change alert as PLAIN text (sent to both channels).
+
+    Names the transition + the binding reason, the current session, and the per-asset
+    bias one-liners, so the message is self-contained (a trader not on the cockpit
+    still gets the full picture). Pure — no I/O.
+    """
+    emoji = _STANCE_EMOJI.get(new, "•")
+    lines = [
+        f"{emoji} ATLAS STANCE CHANGE — {old} → {new}",
+        state.get("stance_reason", ""),
+        f"Session: {state.get('session_name', '?')} ({state.get('session_quality', '?')})",
+        f"BTC {state.get('btc_bias', '?')} {state.get('btc_bias_strength', '')} · "
+        f"XAU {state.get('xau_bias', '?')} {state.get('xau_bias_strength', '')}".strip(),
+        "ATLAS · advisory only",
+    ]
+    return "\n".join(line for line in lines if line)
+
+
+async def send_stance_change_alert(old: str, new: str, state: dict) -> bool:
+    """Push the stance-change alert to Telegram + Discord; record it. Never raises.
+
+    Mirrors check_and_send_pre_event's delivery + logging shape. Returns True iff at
+    least one channel delivered.
+    """
+    text = format_stance_change(old, new, state)
+    tg_ok = await send_telegram_message(html_escape(text), label="Stance Change")
+    dc_ok = await send_discord_message(text)
+    record_alert({
+        "type": "STANCE_CHANGE",
+        "delivered": tg_ok or dc_ok,
+        "channels": {"telegram": tg_ok, "discord": dc_ok},
+        "from": old,
+        "to": new,
+        "headline": f"{old} -> {new}",
+    })
+    return tg_ok or dc_ok
+
+
+async def check_and_send_stance_change(
+    new_stance: str, state: dict, last_stance: str | None
+) -> str:
+    """Push a stance-change alert on escalation; return the stance to remember next.
+
+    The rebuild loop calls this each cycle and stores the return as its new
+    ``last_stance``. Escalation → push (LC1); otherwise a no-op. Never raises.
+    """
+    if should_push_stance_change(last_stance, new_stance):
+        await send_stance_change_alert(last_stance, new_stance, state)
+    return new_stance
+
+
 def schedule_morning_brief(collector, scheduler=None):
     """Register a daily 06:00-Dhaka generate_and_send_brief job; return the scheduler.
 

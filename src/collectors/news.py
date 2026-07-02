@@ -252,7 +252,8 @@ async def poll_once(first_pass: bool) -> list[dict]:
             "direction": direction,
             "published_dhaka": entry["published_dhaka"],
             "seen_at": now,
-            "dispatched": False,
+            "alert_eligible": False,   # LC3: passed the gate (DETECTION) — vs...
+            "dispatched": False,       # ...actually delivered on a channel (DELIVERY)
         }
         _recent_store.append(item)  # recorded as SEEN regardless of what follows
 
@@ -266,8 +267,13 @@ async def poll_once(first_pass: bool) -> list[dict]:
         # §9 forbids ("alerts must be strategy-specific, never generic").
         has_edge = direction["btc"] != "mixed" or direction["xau"] != "mixed"
         if scored["score"] >= ALERT_SCORE_MIN and has_edge:
-            # Record dispatched from the ACTUAL delivery result — a total send failure
-            # (both channels down) must NOT show on the dashboard as a delivered alert.
+            # LC3: mark DETECTION separately from DELIVERY. `alert_eligible` says the
+            # event cleared the gate (so it belongs on the cockpit feed even if the
+            # push failed); `dispatched` records the ACTUAL delivery result (so it is
+            # never labelled "delivered" when both channels were down). Without this,
+            # a detected exchange-hack that failed to send vanished from EVERY
+            # trader-facing surface.
+            item["alert_eligible"] = True
             item["dispatched"] = await dispatch_breaking_alert(item)
             dispatched.append(item)
 
@@ -385,17 +391,22 @@ async def run_monitor() -> None:
 
 
 def get_recent_alerts(now: datetime, within_minutes: int) -> list[dict]:
-    """Recently-DISPATCHED store items within the window, newest first (SYNC).
+    """Recently-ALERT-ELIGIBLE store items within the window, newest first (SYNC).
 
     The forward seam for Session 7's API / Session 8's dashboard "ACTIVE ALERTS"
-    feed. Seeded-but-undispatched items are excluded (they were never alerts).
-    ``now`` is coerced Dhaka-aware (naive → Dhaka-local).
+    feed. Returns items that cleared the alert gate (``alert_eligible``) OR actually
+    delivered (``dispatched``) — audit LC3: a DETECTED-but-undelivered event (both
+    push channels down) must still surface on the cockpit (marked undelivered by the
+    api layer), not vanish. Merely-SEEDED sub-threshold items are still excluded (they
+    were never alerts). ``dispatched`` is retained as the delivery-truth flag so the
+    api layer can distinguish "delivered" from "detected — undelivered". ``now`` is
+    coerced Dhaka-aware (naive → Dhaka-local).
     """
     now = _ensure_aware_dhaka(now)
     cutoff = now - timedelta(minutes=within_minutes)
     recent = [
         it for it in _recent_store
-        if it.get("dispatched") and it["seen_at"] >= cutoff
+        if (it.get("alert_eligible") or it.get("dispatched")) and it["seen_at"] >= cutoff
     ]
     return sorted(recent, key=lambda it: it["seen_at"], reverse=True)
 

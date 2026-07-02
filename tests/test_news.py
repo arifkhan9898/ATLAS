@@ -175,19 +175,27 @@ def test_below_gate_score3_does_not_dispatch(monkeypatch):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# DELIVERY HONESTY — a total send failure is NOT marked dispatched (news.py:265)
+# DELIVERY HONESTY vs DETECTION VISIBILITY — a total send failure is not marked
+# delivered, but the DETECTED event is still surfaced (audit LC3).
 # ═════════════════════════════════════════════════════════════════════════════
-def test_failed_delivery_not_marked_dispatched(monkeypatch):
-    # Both channels down → the item is SEEN but not "dispatched", so the dashboard
-    # ACTIVE ALERTS feed won't falsely show it as a delivered alert.
+def test_failed_delivery_is_detected_but_not_delivered(monkeypatch):
+    # Both channels down. DELIVERY honesty: dispatched stays False (never labelled
+    # delivered). DETECTION visibility (LC3): the event cleared the gate, so it is
+    # marked alert_eligible and STILL surfaces on the dashboard feed — a detected
+    # exchange-hack must never vanish from every trader-facing surface just because
+    # the push failed. (This overturns the old "hidden from feed" behaviour.)
     calls = install_dispatch_spy(monkeypatch, delivered=False)
     install_feeds(monkeypatch, {"Reuters": [entry(FIVE_A)]})
 
     asyncio.run(news.poll_once(first_pass=False))
 
     assert len(calls) == 1                                  # a send WAS attempted
-    assert news._recent_store[0]["dispatched"] is False     # but not recorded delivered
-    assert news.get_recent_alerts(FIXED_NOW, within_minutes=180) == []  # hidden from feed
+    item = news._recent_store[0]
+    assert item["dispatched"] is False                      # DELIVERY: not delivered
+    assert item["alert_eligible"] is True                   # DETECTION: cleared the gate
+    surfaced = news.get_recent_alerts(FIXED_NOW, within_minutes=180)
+    assert len(surfaced) == 1                               # LC3: visible, not hidden
+    assert surfaced[0]["headline"] == FIVE_A
 
 
 def test_dispatch_returns_true_iff_a_channel_delivers(monkeypatch):

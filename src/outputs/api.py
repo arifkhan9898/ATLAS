@@ -35,7 +35,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytz
@@ -45,6 +45,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config.settings import (
+    BREAKING_STANDDOWN_MINUTES,
     BTC_SYMBOL,
     CORS_ORIGINS,
     DHAKA_TZ,
@@ -75,6 +76,7 @@ from src.engine.session import get_day_schedule
 from src.engine.surprise import compute_event_surprise
 from src.outputs.telegram import (
     check_and_send_pre_event,
+    check_and_send_stance_change,
     check_telegram_config_loud,
     schedule_morning_brief,
 )
@@ -298,10 +300,15 @@ def _breaking_item_to_alert(item: dict) -> dict:
     when = item.get("published_dhaka") or item.get("seen_at")
     time_str = when.strftime("%H:%M") if isinstance(when, datetime) else "--:--"
     alert_type = "DANGER" if score >= 5 else "WARNING"
+    # LC3: a DETECTED-but-undelivered event (both push channels down) still belongs on
+    # the cockpit, honestly marked — so the trader isn't blind to it just because the
+    # push failed. dispatched=True (delivered) shows the plain line.
+    undelivered = item.get("alert_eligible") and not item.get("dispatched")
+    suffix = " ⚠ UNDELIVERED — push channels down" if undelivered else ""
     return {
         "type": alert_type,
         "time": time_str,
-        "msg": f"BREAKING [{score}/5] {headline} ({source})",
+        "msg": f"BREAKING [{score}/5] {headline} ({source}){suffix}",
     }
 
 
@@ -356,6 +363,114 @@ def merge_event_reactions(alerts: list[dict], reactions: list[dict]) -> list[dic
         seen_msgs.add(alert["msg"])
         merged.append(alert)
     return merged
+
+
+# Stance conservatism order — a clamp may only RAISE the floor, never de-escalate.
+_STANCE_RANK = {"AGGRESSIVE": 0, "CAUTIOUS": 1, "STANDDOWN": 2}
+
+
+def _raise_stance_floor(state: dict, floor: str, reason: str) -> dict:
+    """Raise ``state["stance"]`` to at least ``floor`` (never lowers it).
+
+    The shared primitive behind the post-brain stance clamps (C2 / H1 / H2). If the
+    current stance is already at/above ``floor`` in conservatism, nothing changes.
+    When it raises to STANDDOWN it also sets ``standdown_active``/``standdown_reason``
+    (which brain.py derives solely from stance == "STANDDOWN"), keeping the state
+    self-consistent. Mutates + returns ``state`` (the orchestrator's fresh build).
+    """
+    if _STANCE_RANK.get(state.get("stance"), 0) < _STANCE_RANK[floor]:
+        state["stance"] = floor
+        state["stance_reason"] = reason
+        if floor == "STANDDOWN":
+            state["standdown_active"] = True
+            state["standdown_reason"] = reason
+    return state
+
+
+def clamp_stance_for_breaking(
+    state: dict, breaking_items: list[dict], now: datetime, standdown_minutes: int
+) -> dict:
+    """A live high-impact breaking alert must move the STANCE, not just sit in the feed.
+
+    Audit H1: ``decide_stance`` never sees breaking news, so a score-5 "exchange
+    hacked" DANGER could coexist with a top-line AGGRESSIVE + ``standdown_active:false``.
+    Here in the orchestrator (brain.py stays pure) we clamp on the breaking items seen
+    within ``standdown_minutes``:
+      • any score >= 5 (DANGER) → STANDDOWN (do not trade into a live critical event),
+      • else any score >= 4 (WARNING) → at least CAUTIOUS.
+    Only raises the floor. Detection — not delivery — drives this, so a detected event
+    still stands the desk down even if both push channels were down (audit LC3).
+    """
+    now = _ensure_aware_dhaka(now)
+    cutoff = now - timedelta(minutes=standdown_minutes)
+    scores = []
+    for it in breaking_items:
+        when = it.get("published_dhaka") or it.get("seen_at")
+        if isinstance(when, datetime) and _ensure_aware_dhaka(when) >= cutoff:
+            scores.append(int(it.get("score", 0)))
+    top = max(scores, default=0)
+    if top >= 5:
+        _raise_stance_floor(
+            state, "STANDDOWN",
+            "Live critical breaking news (5/5) — stand down, do not trade into it",
+        )
+    elif top >= 4:
+        _raise_stance_floor(
+            state, "CAUTIOUS",
+            "Live high-impact breaking news (4/5) — trade cautiously",
+        )
+    return state
+
+
+def clamp_stance_for_surprise(state: dict, reactions: list[dict]) -> dict:
+    """A released Tier-1 SHOCK surprise must not sit beside an AGGRESSIVE stance.
+
+    Audit H2: ``event_reaction`` is computed after the stance is fixed, so a hot-CPI
+    SHOCK (a directional post-print dump — CLAUDE.md §8 "never trade the first 1-2
+    candles post-release") never downgraded the verdict. If any recent reaction is
+    SHOCK, cap the stance at CAUTIOUS. ``reactions`` is already INLINE-filtered by the
+    caller (L8: INLINE carries no edge). Only raises the floor.
+    """
+    if any(r.get("level") == "SHOCK" for r in reactions):
+        _raise_stance_floor(
+            state, "CAUTIOUS",
+            "Tier-1 SHOCK surprise just released — post-print whipsaw, trade cautiously",
+        )
+    return state
+
+
+def build_source_health(
+    calendar_source: str,
+    calendar_exhausted: bool,
+    feed_status: dict,
+    telegram_ok: bool | None,
+) -> dict:
+    """Per-source freshness the DASHBOARD can render (audit A1 / AD6-2 / D4.1).
+
+    The operational truth already lives on /api/health, but the cockpit consumes only
+    the WS AtlasState — so calendar/news/Telegram failures were invisible where the
+    trader looks (a green "LIVE" pill above a fallback calendar / all-feeds-down /
+    undeliverable Telegram). This additive field carries that truth onto the state so
+    a compact health row can render it. Pure — mirrors the other merge/enrich seams.
+      • ``calendar``   — "exhausted" (C2, worst) > "fallback" > "live".
+      • ``news_feeds`` — down / total counts, so "N/M feeds down" distinguishes
+                         "couldn't check" from "genuinely quiet".
+      • ``telegram``   — True/False/None (None = not yet checked, e.g. dev/test).
+    """
+    total = len(feed_status)
+    down = sum(1 for s in feed_status.values() if s == "down")
+    if calendar_exhausted:
+        calendar = "exhausted"
+    elif calendar_source == "fallback":
+        calendar = "fallback"
+    else:
+        calendar = "live"
+    return {
+        "calendar": calendar,
+        "news_feeds_down": down,
+        "news_feeds_total": total,
+        "telegram_deliverable": telegram_ok,
+    }
 
 
 def clamp_stance_for_calendar_gap(state: dict, calendar_exhausted: bool) -> dict:
@@ -485,15 +600,21 @@ def _build_current_state(app: FastAPI) -> dict:
     btc_snap = collector.snapshot(BTC_SYMBOL)
     xau_snap = collector.snapshot(XAU_SYMBOL)
     state = build_atlas_state(now, btc_snap, xau_snap, dxy=None, us10y=None)
+    exhausted = calendar_horizon_exhausted(now)
 
     # ── C2: calendar-horizon guard. If the cache has no forward events, the stance
     #        derived a LOW news risk that is really UNKNOWN risk — never let that read
     #        as AGGRESSIVE/quiet. Clamp AFTER the (pure) brain, mirroring the merge
     #        seam so brain.py stays untouched. ──
-    state = clamp_stance_for_calendar_gap(state, calendar_horizon_exhausted(now))
+    state = clamp_stance_for_calendar_gap(state, exhausted)
 
     breaking = get_recent_alerts(now, NEWS_FEED_WINDOW_MINUTES)
     state["active_alerts"] = merge_breaking_alerts(state["active_alerts"], breaking)
+
+    # ── H1: a LIVE breaking alert must move the stance, not just append to the feed
+    #        (else AGGRESSIVE could sit beside a DANGER). Detection drives it, so it
+    #        holds even if both push channels were down. ──
+    state = clamp_stance_for_breaking(state, breaking, now, BREAKING_STANDDOWN_MINUTES)
 
     # ── Additive dashboard enrichment (Session 8) ────────────────────────────
     # The dashboard needs two SLOWER structural pieces the fast AtlasState omits:
@@ -520,6 +641,19 @@ def _build_current_state(app: FastAPI) -> dict:
     ]
     state["active_alerts"] = merge_event_reactions(state["active_alerts"], reactions)
     state["event_reaction"] = reactions[-1] if reactions else None
+
+    # ── H2: a released Tier-1 SHOCK caps the stance at CAUTIOUS (post-print whipsaw). ──
+    state = clamp_stance_for_surprise(state, reactions)
+
+    # ── A1 / AD6-2 / D4.1: per-source health onto the state so the COCKPIT (which reads
+    #        only the WS AtlasState, never /api/health) can show a fallback calendar /
+    #        feeds-down / undeliverable Telegram — not just a green "LIVE" pill. ──
+    state["source_health"] = build_source_health(
+        calendar_source=get_calendar_source(),
+        calendar_exhausted=exhausted,
+        feed_status=get_feed_status(),
+        telegram_ok=getattr(app.state, "telegram_ok", None),
+    )
     return state
 
 
@@ -543,6 +677,11 @@ async def _rebuild_loop(app: FastAPI) -> None:
             # §9 Type B: fire the pre-event warning once when a Tier-1 event nears
             # (dedup set persists on app.state). Inside the try → failure-isolated.
             await check_and_send_pre_event(app.state.sent_pre_event_ids)
+            # LC1: push a stance-change alert on escalation toward caution — a trader
+            # off the cockpit is otherwise never told the desk should stand down.
+            app.state.last_stance = await check_and_send_stance_change(
+                state["stance"], state, app.state.last_stance
+            )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one bad rebuild must not kill the heartbeat
@@ -641,6 +780,7 @@ async def lifespan(app: FastAPI):
     app.state.background_tasks = []
     app.state.scheduler = None
     app.state.sent_pre_event_ids = set()   # §9 Type B dedup — warn each Tier-1 event once
+    app.state.last_stance = None           # LC1: last stance pushed (None = don't alert yet)
 
     # Quiet the benign Windows Proactor reset spam (page reloads / StrictMode churn)
     # without hiding real loop errors. Harmless on non-Windows loops too.
@@ -686,6 +826,9 @@ async def lifespan(app: FastAPI):
 
         # ── 6. Build the FIRST AtlasState synchronously → /api/state & /ws never see None. ──
         app.state.holder.set(_build_current_state(app))
+        # Seed the LC1 baseline from the startup stance so the first REAL change is what
+        # gets pushed (never an alert just for coming online).
+        app.state.last_stance = app.state.holder.get()["stance"]
         logger.info("First AtlasState built — server ready to serve.")
 
         # ── 7. ONE shared scheduler for BOTH periodic jobs (calendar + morning brief). ──

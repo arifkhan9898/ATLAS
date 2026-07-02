@@ -1,19 +1,28 @@
 # ATLAS — Python dependencies (Python 3.11+)
 # Install:  python -m pip install -r requirements.txt
+#
+# Audit A1/A7 (2026-07-02): re-pinned to the versions actually verified running
+# (the full test suite passes against these), closing the dev/prod-parity gap and
+# the CVE stack the old pins carried. Most relevant: starlette < 0.47 shipped
+# CVE-2025-62727 (unauthenticated Range-header CPU-exhaustion DoS reachable through
+# ATLAS's own StaticFiles dashboard mount) — now pinned explicitly (the CVE carrier
+# is a transitive dep, so a bare fastapi bump alone wouldn't guarantee a safe
+# resolve). Bump these only against a fresh `pytest` run.
 
 # ── Async collectors (Binance WS + HTTP) ──
-websockets==13.1
-httpx==0.27.2
+websockets==15.0.1
+httpx==0.28.1
 
 # ── Breaking-news RSS parsing (Session 6) ──
 feedparser==6.0.11
 
 # ── Backend API + WebSocket server (Session 7) ──
-fastapi==0.115.6
-uvicorn[standard]==0.32.1
+fastapi==0.136.1
+starlette==1.0.0            # pinned explicitly — the CVE-2025-62727 carrier (see header)
+uvicorn[standard]==0.46.0
 
 # ── Alerts: Telegram (Session 4) ──
-python-telegram-bot==21.9
+python-telegram-bot==22.3
 
 # ── Scheduling (morning brief, pre-event warnings) ──
 APScheduler==3.11.0
