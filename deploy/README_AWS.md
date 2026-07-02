@@ -102,37 +102,77 @@ venv/bin/python -m src.outputs.telegram
 
 ## 6. Install the systemd service
 
-The unit assumes `/home/ubuntu/atlas` + `venv/` — edit `User=`, `WorkingDirectory=`,
-`ExecStart=` first if your paths differ.
+Run these from the **project root** — the `deploy/` path is relative, so a
+`cp: cannot stat 'deploy/atlas.service'` error just means you're still in `~`:
 
 ```bash
+cd ~/atlas
 sudo cp deploy/atlas.service /etc/systemd/system/atlas.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now atlas          # start now + auto-start on boot
-systemctl status atlas                     # want: active (running)
-journalctl -u atlas -f                     # live logs
 ```
+
+If `cd ~/atlas` says no such directory, check the clone's name with `ls ~` — cloning
+without the `atlas` argument (`git clone <url>` alone) names the folder after the
+repo. Either rename it (`mv ~/<repo-name> ~/atlas`) or edit the paths in the unit
+file (`WorkingDirectory=` and `ExecStart=`) to match — the unit assumes
+`/home/ubuntu/atlas` with the venv at `/home/ubuntu/atlas/venv`.
 
 The unit sets `ATLAS_API_HOST=0.0.0.0` itself and restarts the service on any crash
 (`Restart=always`). Secrets stay in `.env`, loaded by python-dotenv — deliberately
 **not** via systemd `EnvironmentFile=`, which does not strip inline comments and would
 corrupt `TELEGRAM_CHAT_ID` (CLAUDE.md invariant #8).
 
+## 7. Running the system — there is nothing more to run
+
+Once `enable --now` succeeds, **the system is already running**: systemd started it
+and keeps it running 24/7 (auto-restart on crash, auto-start on reboot). You never
+run `python -m src.main` yourself on the server — that command is only for the
+one-time foreground smoke test (§5) or debugging (§8). Confirm it's up:
+
+```bash
+systemctl status atlas          # want: "active (running)"
+journalctl -u atlas -f          # live logs — watch the startup sequence:
+                                # collector seeds BTC+PAXG → calendar LIVE →
+                                # news silent-seed → first AtlasState → serving
+```
+
+Then from your own machine (browser):
+
+- `http://<EC2_PUBLIC_IP>:8000/` — the dashboard; the connection pill should go **LIVE**
+- `http://<EC2_PUBLIC_IP>:8000/api/health` — expect `"ok"`, or `"degraded"` with the
+  reason named
+
+(The public IP is on the EC2 console instance page. Your inbound rule must allow
+port 8000 **from your current IP** — a "My IP" rule goes stale when your IP changes.)
+
 **Prove 24/7:** `sudo reboot`, wait a minute, then hit `/api/health` again without
 touching SSH — the service must have come back on its own.
 
-## 7. Day-2 operations
+The 06:00 Asia/Dhaka morning brief, pre-event warnings, and breaking-news alerts all
+run inside this one process — nothing else to schedule on the host (no cron).
+
+## 8. Day-2 operations
 
 | Task | Command |
 |---|---|
 | Live logs | `journalctl -u atlas -f` |
+| Last 100 log lines | `journalctl -u atlas -n 100` |
 | Restart | `sudo systemctl restart atlas` |
+| Stop / start | `sudo systemctl stop atlas` / `sudo systemctl start atlas` |
 | Deploy an update | `cd ~/atlas && git pull && venv/bin/pip install -r requirements.txt && sudo systemctl restart atlas` |
 | Manual STANDDOWN kill-switch | `touch ~/atlas/data/force_standdown` (remove the file to clear — live, no restart) |
 | Health from your machine | `curl http://<EC2_IP>:8000/api/health` |
 
-The 06:00 Asia/Dhaka morning brief, pre-event warnings, and breaking-news alerts all
-run inside this one process — nothing else to schedule on the host (no cron).
+**Foreground debugging** — to run manually and watch it live, stop the service first
+so port 8000 is free, and restart it when done:
+
+```bash
+sudo systemctl stop atlas
+cd ~/atlas
+ATLAS_API_HOST=0.0.0.0 venv/bin/python -m src.main    # Ctrl-C to quit
+sudo systemctl start atlas
+```
 
 ## Troubleshooting
 
