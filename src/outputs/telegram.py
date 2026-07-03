@@ -59,7 +59,7 @@ from config.settings import (
 from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
 from src.outputs.alert_log import read_alerts, record_alert
-from src.outputs.discord import send_discord_message
+from src.outputs.discord import send_discord_message, validate_discord_config
 
 logger = logging.getLogger(__name__)
 
@@ -541,6 +541,44 @@ def _html_to_plain(html: str) -> str:
     return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
 
+def format_partial_brief_notice(failed_channel: str, delivered_channel: str,
+                                attempts: int) -> str:
+    """Ops notice for a PARTIAL brief delivery — plain text, safe on both channels.
+
+    Sent through the channel that DID deliver when the other missed the Morning Brief
+    after its retries: a single-channel loss at 06:00 is otherwise invisible (absence
+    reads as a quiet morning, not a failure — the exact 2026-07-03 incident). Plain
+    text with no <, >, or & so the one string survives Telegram's HTML parse mode
+    and Discord unchanged.
+    """
+    plural = "attempts" if attempts != 1 else "attempt"
+    return (
+        f"⚠ MORNING BRIEF DELIVERY GAP\n"
+        f"Today's brief FAILED on {failed_channel} after {attempts} {plural} — "
+        f"it WAS delivered here on {delivered_channel}.\n"
+        f"Action: read the brief here; treat {failed_channel} as unreliable until "
+        f"its next alert arrives."
+    )
+
+
+async def _send_with_retry(send_once, channel: str, max_attempts: int) -> bool:
+    """Bounded PER-CHANNEL retry for one brief send. ``send_once`` must never raise.
+
+    Audit A4, per-channel form (2026-07-03): the original loop retried only on a
+    TOTAL both-channel failure, so one channel's success suppressed the other's
+    retries — a single transient Telegram timeout at 06:00 lost the primary
+    channel's brief with zero retries. Each channel now recovers independently.
+    """
+    for attempt in range(max_attempts):
+        if attempt > 0:
+            logger.warning("Morning Brief: %s retry %d/%d after a failed send",
+                           channel, attempt + 1, max_attempts)
+            await asyncio.sleep(BRIEF_RETRY_DELAY_SECONDS)
+        if await send_once():
+            return True
+    return False
+
+
 async def generate_and_send_brief(collector) -> bool:
     """Build the brief from LIVE state and send it to BOTH channels. True if any delivered.
 
@@ -560,27 +598,41 @@ async def generate_and_send_brief(collector) -> bool:
     text = format_morning_brief(state, day_schedule, todays_events)
     plain = _html_to_plain(text)
 
-    # Audit A4: bounded retry on a TOTAL (both-channel) failure — a transient blip at
-    # 06:00 no longer silently loses the day's brief. Skip retries when the Telegram
-    # creds are structurally invalid AND we're relying on it (nothing to retry gains) —
-    # but a valid-cred transient failure gets BRIEF_SEND_MAX_ATTEMPTS tries.
-    creds_ok = validate_telegram_config()[0]
-    max_attempts = BRIEF_SEND_MAX_ATTEMPTS if creds_ok else 1
-    tg_ok = dc_ok = False
-    for attempt in range(max_attempts):
-        if attempt > 0:
-            logger.warning("Morning Brief: retry %d/%d after a failed send",
-                           attempt + 1, max_attempts)
-            await asyncio.sleep(BRIEF_RETRY_DELAY_SECONDS)
-        tg_ok = await send_telegram_message(text, label="Morning Brief")
-        dc_ok = await send_discord_message(plain)
-        if tg_ok or dc_ok:
-            break
-    record_alert({
+    # Audit A4 (per-channel): each channel retries its OWN transient failures up to
+    # BRIEF_SEND_MAX_ATTEMPTS — §9 promises the brief on BOTH channels, so Discord
+    # succeeding must not swallow Telegram's retries (or vice versa). Structurally
+    # invalid creds still get exactly one attempt (nothing to retry gains).
+    tg_attempts = BRIEF_SEND_MAX_ATTEMPTS if validate_telegram_config()[0] else 1
+    dc_attempts = BRIEF_SEND_MAX_ATTEMPTS if validate_discord_config()[0] else 1
+    tg_ok, dc_ok = await asyncio.gather(
+        _send_with_retry(lambda: send_telegram_message(text, label="Morning Brief"),
+                         "Telegram", tg_attempts),
+        _send_with_retry(lambda: send_discord_message(plain), "Discord", dc_attempts),
+    )
+
+    # Exactly one channel missed the brief → say so through the one that worked
+    # (single attempt, advisory — the senders never raise).
+    notice_sent = None
+    if tg_ok != dc_ok:
+        failed, attempts = ("Telegram", tg_attempts) if not tg_ok else ("Discord", dc_attempts)
+        delivered_on = "Discord" if not tg_ok else "Telegram"
+        logger.warning("Morning Brief: %s failed after %d attempt(s) — notifying via %s",
+                       failed, attempts, delivered_on)
+        notice = format_partial_brief_notice(failed, delivered_on, attempts)
+        if tg_ok:
+            notice_sent = await send_telegram_message(notice, label="brief delivery-gap notice")
+        else:
+            notice_sent = await send_discord_message(notice)
+
+    record = {
         "type": "MORNING_BRIEF",
         "delivered": tg_ok or dc_ok,
         "channels": {"telegram": tg_ok, "discord": dc_ok},
-    })
+    }
+    if tg_ok != dc_ok:
+        record["partial"] = True
+        record["notice_sent"] = notice_sent
+    record_alert(record)
     return tg_ok or dc_ok
 
 

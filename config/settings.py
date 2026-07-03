@@ -152,7 +152,9 @@ MORNING_BRIEF_LEAD_MINUTES = 2   # audit P1: fire this many minutes BEFORE 06:00
                                  # after firing). The brief's own caption stamps the ACTUAL
                                  # build time, so a late (misfire-grace) send is labelled
                                  # honestly rather than a fixed "06:00".
-BRIEF_SEND_MAX_ATTEMPTS = 3      # audit A4: bounded retry on a total (both-channel) failure
+BRIEF_SEND_MAX_ATTEMPTS = 3      # audit A4: bounded PER-CHANNEL retry for the brief sends
+                                 # (2026-07-03: was total-failure-only — Discord succeeding
+                                 # suppressed Telegram's retries and lost the primary brief)
 BRIEF_RETRY_DELAY_SECONDS = 10   # short backoff between brief send attempts
 POST_EVENT_BLACKOUT_MINUTES = 30  # blackout extends this many minutes AFTER an event
                                   # (pre-event side reuses STANDDOWN_MINUTES = 30)

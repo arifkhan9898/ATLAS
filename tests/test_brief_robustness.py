@@ -1,11 +1,14 @@
-"""Audit MEDIUM — 06:00 brief robustness (A4 retry) + honest timing (P1).
+"""Audit MEDIUM — 06:00 brief robustness (A4 retry, per-channel) + honest timing (P1).
 
-A4: the brief sent once with no retry, so a transient blip at 06:00 lost the day's
-brief silently. Now a total (both-channel) failure retries up to
-BRIEF_SEND_MAX_ATTEMPTS (skipped when creds are structurally invalid — nothing to
-retry). P1: the brief fires MORNING_BRIEF_LEAD_MINUTES before 06:00 (lands BY 06:00)
-and its caption stamps the ACTUAL build time, so a late misfire-grace send reads
-honestly instead of a fixed "06:00".
+A4 (per-channel form, 2026-07-03): the original retry fired only on a TOTAL
+both-channel failure, so Discord succeeding suppressed Telegram's retries — a single
+transient Telegram timeout at 06:00 lost the primary channel's brief with zero
+retries (observed live on EC2). Each channel now retries its own failures up to
+BRIEF_SEND_MAX_ATTEMPTS (structurally invalid creds still get exactly one attempt),
+and a PARTIAL delivery pushes a delivery-gap notice through the channel that worked.
+P1: the brief fires MORNING_BRIEF_LEAD_MINUTES before 06:00 (lands BY 06:00) and its
+caption stamps the ACTUAL build time, so a late misfire-grace send reads honestly
+instead of a fixed "06:00".
 """
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -71,49 +74,144 @@ def test_brief_cron_fires_before_target():
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# A4 — a transient failure retries; a valid-cred send eventually delivers
+# A4 (per-channel) — each channel retries its OWN transient failures
 # ═════════════════════════════════════════════════════════════════════════════
-def test_brief_retries_then_delivers(monkeypatch):
-    monkeypatch.setattr(tg, "validate_telegram_config", lambda: (True, "ok"))
+def _wire(monkeypatch, tg_send, dc_send, *, tg_valid=True, dc_valid=True):
+    """Common harness: valid-by-default configs, zero retry delay, captured log."""
+    records = []
+    monkeypatch.setattr(tg, "validate_telegram_config", lambda: (tg_valid, "test"))
+    monkeypatch.setattr(tg, "validate_discord_config", lambda: (dc_valid, "test"))
     monkeypatch.setattr(tg, "BRIEF_RETRY_DELAY_SECONDS", 0)   # no real sleep in the test
     monkeypatch.setattr(brain, "get_next_tier1_event", lambda now: (None, None))
-    monkeypatch.setattr(tg, "record_alert", lambda rec: None)
+    monkeypatch.setattr(tg, "record_alert", records.append)
+    monkeypatch.setattr(tg, "send_telegram_message", tg_send)
+    monkeypatch.setattr(tg, "send_discord_message", dc_send)
+    return records
 
-    attempts = {"tg": 0}
+
+def test_brief_retries_then_delivers(monkeypatch):
+    # Telegram fails once then recovers; Discord fine → both delivered, no notice.
+    calls = {"tg": 0, "dc": 0}
 
     async def _tg(text, label=None):
-        attempts["tg"] += 1
-        return attempts["tg"] >= 2     # fail the 1st attempt, succeed the 2nd
+        calls["tg"] += 1
+        return calls["tg"] >= 2         # fail the 1st attempt, succeed the 2nd
 
     async def _dc(text):
-        return False                    # Discord down → forces the retry path
+        calls["dc"] += 1
+        return True
 
-    monkeypatch.setattr(tg, "send_telegram_message", _tg)
-    monkeypatch.setattr(tg, "send_discord_message", _dc)
-
+    records = _wire(monkeypatch, _tg, _dc)
     delivered = asyncio.run(tg.generate_and_send_brief(_FakeCollector()))
     assert delivered is True
-    assert attempts["tg"] == 2          # retried exactly once
+    assert calls["tg"] == 2             # retried exactly once
+    assert calls["dc"] == 1             # Discord's success didn't inherit tg's retries
+    assert records[-1]["channels"] == {"telegram": True, "discord": True}
+    assert "partial" not in records[-1]
+
+
+def test_single_channel_failure_retries_and_notifies(monkeypatch):
+    # THE 2026-07-03 incident: Telegram times out, Discord delivers. Telegram must
+    # burn ALL its attempts (old code gave it zero retries once Discord succeeded),
+    # and the trader must hear about the gap on Discord.
+    calls = {"tg": 0, "dc": []}
+
+    async def _tg(text, label=None):
+        calls["tg"] += 1
+        return False                    # every attempt times out
+
+    async def _dc(text):
+        calls["dc"].append(text)
+        return True
+
+    records = _wire(monkeypatch, _tg, _dc)
+    delivered = asyncio.run(tg.generate_and_send_brief(_FakeCollector()))
+    assert delivered is True
+    assert calls["tg"] == settings.BRIEF_SEND_MAX_ATTEMPTS   # full retry budget spent
+    assert len(calls["dc"]) == 2                             # the brief + the gap notice
+    assert "DELIVERY GAP" in calls["dc"][1] and "Telegram" in calls["dc"][1]
+    rec = records[-1]
+    assert rec["channels"] == {"telegram": False, "discord": True}
+    assert rec["partial"] is True and rec["notice_sent"] is True
+
+
+def test_partial_failure_notice_via_telegram(monkeypatch):
+    # Mirror direction: Discord dead, Telegram fine → notice arrives on Telegram.
+    calls = {"tg": [], "dc": 0}
+
+    async def _tg(text, label=None):
+        calls["tg"].append(text)
+        return True
+
+    async def _dc(text):
+        calls["dc"] += 1
+        return False
+
+    records = _wire(monkeypatch, _tg, _dc)
+    assert asyncio.run(tg.generate_and_send_brief(_FakeCollector())) is True
+    assert calls["dc"] == settings.BRIEF_SEND_MAX_ATTEMPTS
+    assert len(calls["tg"]) == 2
+    assert "DELIVERY GAP" in calls["tg"][1] and "Discord" in calls["tg"][1]
+    assert records[-1]["partial"] is True
+
+
+def test_both_fail_no_notice(monkeypatch):
+    # A total failure has no working channel to notify — record honestly, no notice.
+    calls = {"tg": 0, "dc": 0}
+
+    async def _tg(text, label=None):
+        calls["tg"] += 1
+        return False
+
+    async def _dc(text):
+        calls["dc"] += 1
+        return False
+
+    records = _wire(monkeypatch, _tg, _dc)
+    assert asyncio.run(tg.generate_and_send_brief(_FakeCollector())) is False
+    assert calls["tg"] == settings.BRIEF_SEND_MAX_ATTEMPTS
+    assert calls["dc"] == settings.BRIEF_SEND_MAX_ATTEMPTS
+    rec = records[-1]
+    assert rec["delivered"] is False
+    assert rec["channels"] == {"telegram": False, "discord": False}
+    assert "partial" not in rec
 
 
 def test_brief_no_retry_when_creds_invalid(monkeypatch):
-    monkeypatch.setattr(tg, "validate_telegram_config", lambda: (False, "bad chat id"))
-    monkeypatch.setattr(tg, "BRIEF_RETRY_DELAY_SECONDS", 0)
-    monkeypatch.setattr(brain, "get_next_tier1_event", lambda now: (None, None))
-    monkeypatch.setattr(tg, "record_alert", lambda rec: None)
-
-    attempts = {"tg": 0}
+    # Structurally invalid creds → exactly one attempt per bad channel (nothing to
+    # retry gains); a config failure must never become a retry storm.
+    calls = {"tg": 0, "dc": 0}
 
     async def _tg(text, label=None):
-        attempts["tg"] += 1
+        calls["tg"] += 1
         return False
 
     async def _dc(text):
+        calls["dc"] += 1
         return False
 
-    monkeypatch.setattr(tg, "send_telegram_message", _tg)
-    monkeypatch.setattr(tg, "send_discord_message", _dc)
-
+    _wire(monkeypatch, _tg, _dc, tg_valid=False, dc_valid=False)
     delivered = asyncio.run(tg.generate_and_send_brief(_FakeCollector()))
     assert delivered is False
-    assert attempts["tg"] == 1          # single attempt — no retry storm on a dead channel
+    assert calls["tg"] == 1
+    assert calls["dc"] == 1
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Pure — format_partial_brief_notice
+# ═════════════════════════════════════════════════════════════════════════════
+def test_partial_notice_names_both_channels():
+    note = tg.format_partial_brief_notice("Telegram", "Discord", 3)
+    assert "Telegram" in note and "Discord" in note
+    assert "3 attempts" in note
+
+
+def test_partial_notice_singular_attempt():
+    note = tg.format_partial_brief_notice("Discord", "Telegram", 1)
+    assert "1 attempt" in note and "attempts" not in note
+
+
+def test_partial_notice_is_parse_mode_safe():
+    # Sent verbatim through Telegram's HTML parse mode AND Discord — no markup chars.
+    note = tg.format_partial_brief_notice("Telegram", "Discord", 3)
+    assert "<" not in note and ">" not in note and "&" not in note
