@@ -17,3 +17,7 @@ node_modules/
 
 # ── Runtime data (persistent alert log store) ──
 data/
+
+# pytest-cov artifact
+.coverage
+htmlcov/
