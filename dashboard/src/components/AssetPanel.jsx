@@ -162,10 +162,11 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
       </div>
 
       {/* Structure (accuracy #3): 1h/4h trend + key levels. Absent → nothing drawn. */}
-      {(s.htf || s.levels || s.flow) && (() => {
+      {(s.htf || s.levels || s.flow || s.derivatives) && (() => {
         const htf = s.htf || {};
         const lv = s.levels || {};
         const fl = s.flow || null;
+        const dv = s.derivatives || null;
         const arrow = (t) =>
           typeof t !== "number" ? "·" : t > 0.25 ? "▲" : t < -0.25 ? "▼" : "→";
         const tcol = (t) =>
@@ -198,6 +199,19 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
                   <span style={{ color: C.amber, fontWeight: 700 }}>
                     {" "}· {fl.divergence === "BEARISH" ? "BEAR" : "BULL"} DIV
                   </span>
+                )}
+              </div>
+            )}
+            {dv && (
+              <div
+                title="Binance perpetual futures: funding per 8h · 1h open-interest change · global account long/short ratio"
+                style={{ fontSize: 9, fontFamily: "monospace", marginTop: 2, color: C.muted }}
+              >
+                FUND {(dv.funding_rate * 100).toFixed(3)}% · OI{" "}
+                {typeof dv.oi_change_1h_pct === "number" ? `${dv.oi_change_1h_pct >= 0 ? "+" : ""}${dv.oi_change_1h_pct}%` : "—"}
+                {" "}· L/S {typeof dv.long_short_ratio === "number" ? dv.long_short_ratio.toFixed(2) : "—"}
+                {dv.crowding && (
+                  <span style={{ color: C.amber, fontWeight: 700 }}> · CROWDED {dv.crowding}</span>
                 )}
               </div>
             )}

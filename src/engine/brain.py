@@ -50,6 +50,7 @@ from config.settings import (
     BTC_SYMBOL,
     CAUTION_MINUTES,
     CVD_MIN_MAGNITUDE_BY_SYMBOL,
+    DERIV_CROWDED_FACTOR,
     DHAKA_TZ,
     FLOW_DIVERGENCE_FACTOR,
     HTF_COUNTER_TREND_FACTOR,
@@ -245,6 +246,21 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
             if strength < BIAS_NEUTRAL_BAND:
                 bias = _NEUTRAL
         extras.append(f"{divergence.lower()} CVD divergence")
+    # Accuracy #4 — crowded derivatives positioning (BTC). A lean IN the crowded
+    # direction (crowded longs + BULLISH) keeps DERIV_CROWDED_FACTOR — crowded trades
+    # unwind against themselves; a lean against the crowd is named ("squeeze fuel").
+    deriv = snapshot.get("derivatives") or {}
+    crowd = deriv.get("crowding")
+    if crowd in ("LONGS", "SHORTS") and bias != _NEUTRAL:
+        detail = ", ".join(deriv.get("reasons") or [])
+        detail = f" ({detail})" if detail else ""
+        if (crowd == "LONGS") == (score > 0):
+            strength = round(strength * DERIV_CROWDED_FACTOR)
+            if strength < BIAS_NEUTRAL_BAND:
+                bias = _NEUTRAL
+            extras.append(f"crowded {crowd.lower()}{detail}")
+        else:
+            extras.append(f"crowded {crowd.lower()} = squeeze fuel{detail}")
     levels = snapshot.get("levels") or {}
     if levels.get("context"):
         extras.append(levels["context"][0])

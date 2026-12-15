@@ -70,6 +70,8 @@ from src.collectors.calendar import (
     refresh_calendar,
     schedule_calendar_refresh,
 )
+from src.collectors.derivatives import refresh_derivatives, schedule_derivatives_refresh
+from src.collectors.enrichment import enrich_snapshots
 from src.collectors.macro import get_macro_snapshot, refresh_all as refresh_macro, schedule_macro_refresh
 from src.collectors.news import (
     get_feed_status,
@@ -549,6 +551,19 @@ def clamp_stance_for_xau_spread(
     return state
 
 
+def add_crowding_alert(alerts: list[dict], deriv: dict | None, now: datetime) -> list[dict]:
+    """Append a WARNING when BTC derivatives positioning is crowded (accuracy #4). Pure."""
+    if not deriv or deriv.get("crowding") not in ("LONGS", "SHORTS"):
+        return alerts
+    side = deriv["crowding"]
+    detail = ", ".join(deriv.get("reasons") or [])
+    risk = "long squeeze / flush risk" if side == "LONGS" else "short squeeze risk"
+    msg = f"BTC crowded {side.lower()} ({detail}) — {risk}; don't chase that side"
+    if msg in {a.get("msg") for a in alerts}:
+        return alerts
+    return [*alerts, {"type": "WARNING", "time": f"{now:%H:%M}", "msg": msg}]
+
+
 def clamp_stance_for_medium_news(state: dict) -> dict:
     """Cap AGGRESSIVE when the news-risk gauge already reads MEDIUM (audit L3).
 
@@ -799,8 +814,9 @@ def _build_current_state(app: FastAPI) -> dict:
     """
     collector: PriceCollector = app.state.collector
     now = _now_dhaka()
-    btc_snap = collector.snapshot(BTC_SYMBOL)
-    xau_snap = collector.snapshot(XAU_SYMBOL)
+    btc_snap, xau_snap = enrich_snapshots(
+        collector.snapshot(BTC_SYMBOL), collector.snapshot(XAU_SYMBOL), now
+    )
     macro = get_macro_snapshot(now)        # optional enrichment, fresh-gated
     state = build_atlas_state(now, btc_snap, xau_snap, dxy=macro["dxy"], us10y=macro["us10y"])
     state["macro_as_of"] = {"dxy": macro["dxy_as_of"], "us10y": macro["us10y_as_of"]}
@@ -869,6 +885,11 @@ def _build_current_state(app: FastAPI) -> dict:
     )
     state = clamp_stance_for_xau_spread(
         state, state["xau_liquidity"], state.get("xau_bias_strength", 0), BIAS_STRONG, now
+    )
+
+    # ── Accuracy #4: crowded BTC derivatives positioning → a named WARNING. ──
+    state["active_alerts"] = add_crowding_alert(
+        state["active_alerts"], btc_snap.get("derivatives"), now
     )
 
     # ── L3: align the stance with the MEDIUM news gauge (no AGGRESSIVE with a Tier-1
@@ -1079,6 +1100,10 @@ async def lifespan(app: FastAPI):
         # ── 5b. Prime the OPTIONAL macro enrichment (DXY / US10Y). Bounded + isolated:
         #        a slow or dead Yahoo/FRED must never delay or break startup. ──
         try:
+            await asyncio.wait_for(refresh_derivatives(), timeout=15)
+        except Exception:  # noqa: BLE001 — optional enrichment
+            logger.warning("derivatives prime failed — continuing without it")
+        try:
             await asyncio.wait_for(refresh_macro(), timeout=15)
         except Exception:  # noqa: BLE001 — optional source (CLAUDE.md §6)
             logger.warning("macro enrichment prime failed — continuing without it")
@@ -1099,6 +1124,7 @@ async def lifespan(app: FastAPI):
         scheduler = schedule_calendar_refresh()              # fresh Dhaka-tz scheduler…
         schedule_morning_brief(app.state.collector, scheduler)  # …both jobs on the same one
         schedule_macro_refresh(scheduler)                    # DXY 5m / US10Y 15m (optional)
+        schedule_derivatives_refresh(scheduler)              # BTC funding / OI / L-S (5m)
         scheduler.start()
         app.state.scheduler = scheduler
         logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")

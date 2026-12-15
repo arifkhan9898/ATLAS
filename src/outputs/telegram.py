@@ -589,8 +589,11 @@ async def generate_and_send_brief(collector) -> bool:
     snapshots don't block the send (CLAUDE.md §11 graceful degradation).
     """
     now = _dhaka_now()
-    btc_snap = collector.snapshot(BTC_SYMBOL)
-    xau_snap = collector.snapshot(XAU_SYMBOL)
+    from src.collectors.enrichment import enrich_snapshots   # lazy: avoids an import cycle
+
+    btc_snap, xau_snap = enrich_snapshots(
+        collector.snapshot(BTC_SYMBOL), collector.snapshot(XAU_SYMBOL), now
+    )
 
     state = build_atlas_state(now=now, btc_snapshot=btc_snap, xau_snapshot=xau_snap)
     day_schedule = get_day_schedule(now)

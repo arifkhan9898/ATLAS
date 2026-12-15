@@ -68,6 +68,7 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "stale": bool(btc.get("is_stale")),
             "htf": _htf(btc),
             "flow_div": _div(btc),
+            "crowding": (btc.get("derivatives") or {}).get("crowding"),   # accuracy #4
         },
         "xau": {
             "bias": state.get("xau_bias"),
@@ -220,6 +221,9 @@ def grade_records(
                 sign = _SIGN.get(row["bias"])
                 row["htf_alignment"] = htf_alignment(sign, a0.get("htf"))
                 row["divergence"] = divergence_alignment(sign, a0.get("flow_div"))
+                crowd = {"LONGS": "BULLISH", "SHORTS": "BEARISH"}.get(a0.get("crowding"))
+                row["crowding"] = (None if asset != "btc"
+                                   else divergence_alignment(sign, crowd))
                 if sign is not None:
                     row["edge"] = sign * ret
                     row["result"] = classify(row["edge"], flat_pct[asset])
@@ -296,6 +300,8 @@ def summarize(rows: list[dict], bands: tuple, min_samples: int) -> dict:
                 "by_htf": group(lambda r: r.get("htf_alignment")),
                 # accuracy #5: are calls opposed by a CVD divergence really worse?
                 "by_divergence": group(lambda r: r.get("divergence")),
+                # accuracy #4: calls WITH a crowded side ("with") should do worse
+                "by_crowding": group(lambda r: r.get("crowding")),
                 "weekend": _stats([r for r in directional if r["weekend"]], min_samples),
                 "weekday": _stats([r for r in directional if not r["weekend"]], min_samples),
                 # Suppressed raw reads while spot gold was shut (XAU only) — evidence
@@ -345,6 +351,8 @@ def format_report(summary: dict, n_records: int, days: int) -> str:
                 lines.append(_fmt_stats(f"HTF {align}", s))
             for align, s in block.get("by_divergence", {}).items():
                 lines.append(_fmt_stats(f"CVD div {align}", s))
+            for align, s in block.get("by_crowding", {}).items():
+                lines.append(_fmt_stats(f"crowd {align}", s))
             lines.append(_fmt_stats("weekend", block["weekend"]))
             if block["closed_market_raw"]["n"]:
                 lines.append(_fmt_stats("spot closed (raw)", block["closed_market_raw"]))

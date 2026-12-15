@@ -290,6 +290,23 @@ MACRO_FETCH_TIMEOUT = 10.0       # seconds per HTTP call
 DXY_MAX_AGE_MINUTES = 3 * DXY_REFRESH_MINUTES
 US10Y_MAX_AGE_MINUTES = 3 * US10Y_REFRESH_MINUTES
 
+# ── BTC derivatives positioning (accuracy #4) ────────────────────────────────
+# Binance USDⓈ-M futures public REST (free, no key; geo-blocked in the US like spot —
+# the EC2 box is in a non-US region). Polled; a value older than ~3 cycles reads None.
+FAPI_BASE = "https://fapi.binance.com"
+DERIV_SYMBOL = BTC_SYMBOL
+DERIV_REFRESH_MINUTES = 5
+DERIV_MAX_AGE_MINUTES = 3 * DERIV_REFRESH_MINUTES
+DERIV_FETCH_TIMEOUT = 10.0
+DERIV_OI_LOOKBACK_BARS = 12          # 5m OI history bars → 1h open-interest change
+# Crowding = one-sided positioning that tends to unwind against itself:
+FUNDING_HOT = 0.0005                 # ≥ +0.05% per 8h = longs paying up (crowded longs)
+FUNDING_COLD = -0.0003               # ≤ −0.03% per 8h = shorts paying (crowded shorts)
+OI_RISING_PCT = 2.0                  # 1h OI growth ≥ this % = fresh leverage piling in
+LS_RATIO_HIGH = 2.5                  # global account long/short ≥ this = retail long-heavy
+LS_RATIO_LOW = 0.6                   # ≤ this = retail short-heavy
+DERIV_CROWDED_FACTOR = 0.85          # a BTC lean IN the crowded direction keeps this much
+
 # ── Live economic calendar (CLAUDE.md §6, Session 5 — calendar.py) ────────────
 # CALENDAR_FEED_URL is the ONE external dependency this module adds. The
 # hardcoded config/events_2026.py fallback fully covers its absence — calendar.py

@@ -37,7 +37,7 @@ def test_build_prediction_record_shape_and_cold_start():
              "xau_liquidity": {"status": "THIN"}}
     r = oc.build_prediction_record(state, T0)
     assert r["btc"] == {"bias": "BULLISH", "strength": 64, "price": 100000.0, "stale": False,
-                        "htf": None, "flow_div": None}
+                        "htf": None, "flow_div": None, "crowding": None}
     assert r["xau"]["stale"] is True and r["xau"]["liquidity"] == "THIN"
     assert r["weekend"] is False
     state["btc"]["price"] = 0
@@ -221,3 +221,10 @@ def test_divergence_alignment_and_bucket():
     a["btc"]["flow_div"] = "BEARISH"           # bullish call against a bearish divergence
     summ = oc.summarize(_grade([a, b]), ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
     assert summ["btc"]["60"]["by_divergence"]["against"]["misses"] == 1
+
+
+def test_by_crowding_bucket_btc_only():
+    a, b = rec(0, 100.0), rec(60, 99.0)
+    a["btc"]["crowding"] = "LONGS"             # bullish call WITH crowded longs
+    summ = oc.summarize(_grade([a, b]), ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
+    assert summ["btc"]["60"]["by_crowding"]["with"]["misses"] == 1
