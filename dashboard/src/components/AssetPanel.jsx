@@ -161,6 +161,40 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
         {biasReason || "—"}
       </div>
 
+      {/* Structure (accuracy #3): 1h/4h trend + key levels. Absent → nothing drawn. */}
+      {(s.htf || s.levels) && (() => {
+        const htf = s.htf || {};
+        const lv = s.levels || {};
+        const arrow = (t) =>
+          typeof t !== "number" ? "·" : t > 0.25 ? "▲" : t < -0.25 ? "▼" : "→";
+        const tcol = (t) =>
+          typeof t !== "number" ? C.dim : t > 0.25 ? C.green : t < -0.25 ? C.red : C.muted;
+        const num = (v) => (typeof v === "number" ? fmt(v) : "—");
+        return (
+          <div style={{ background: C.surface, borderRadius: 6, padding: "6px 8px", marginBottom: 8 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9, fontFamily: "monospace" }}>
+              <span style={{ color: C.muted, letterSpacing: 1.5 }}>STRUCTURE</span>
+              <span>
+                <span style={{ color: tcol(htf.trend_1h) }}>1H {arrow(htf.trend_1h)}</span>{" "}
+                <span style={{ color: tcol(htf.trend_4h) }}>4H {arrow(htf.trend_4h)}</span>{" "}
+                <span style={{ color: C.text, fontWeight: 700 }}>{htf.label || "—"}</span>
+              </span>
+            </div>
+            <div style={{ fontSize: 9, color: C.muted, fontFamily: "monospace", marginTop: 3, lineHeight: 1.6 }}>
+              PDH {num(lv.pdh)} · PDL {num(lv.pdl)}
+              <br />
+              ASIA {num(lv.asia_low)}–{num(lv.asia_high)}
+              {lv.asia_forming ? " (forming)" : ""} · OPEN {num(lv.session_open)}
+            </div>
+            {Array.isArray(lv.context) && lv.context.length > 0 && (
+              <div style={{ fontSize: 9, color: C.text, fontFamily: "monospace", marginTop: 2 }}>
+                {lv.context.join(" · ")}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Stats row */}
       <div style={{ display: "flex", gap: 8 }}>
         {[

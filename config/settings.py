@@ -216,6 +216,25 @@ SEED_REPAIR_INTERVAL = 60  # background self-heal cadence (seconds): re-seed any
 # brain stays sign-only (BTC/PAXG magnitudes differ ~20×).
 CVD_SESSION_ANCHOR = True
 
+# ── Higher-timeframe structure (accuracy #3) ─────────────────────────────────
+# A second, slower candle series per asset — 1h bars over REST (no extra WS stream),
+# refreshed periodically — gives the 1h / 4h trend and the key levels a 5m-only bias
+# cannot see. 4h bars are aggregated from the 1h series on UTC 4h boundaries.
+HTF_INTERVAL = "1h"
+HTF_KLINE_LIMIT = 240             # ~10 days of 1h bars (≥ 80 needed for EMA20 on 4h)
+HTF_REFRESH_SECONDS = 900         # 1h structure moves slowly — refresh every 15 min
+HTF_EMA_PERIOD_1H = 50            # 1h trend = price vs EMA50(1h)
+HTF_EMA_PERIOD_4H = 20            # 4h trend = price vs EMA20(4h)
+HTF_ATR_PERIOD = 14               # 1h ATR — the yardstick for "how far from the EMA"
+HTF_TREND_FULL_ATR = 2.0          # price this many 1h-ATRs from the EMA = full ±1 trend
+HTF_TREND_FLAT = 0.25             # |combined trend| below this = FLAT (no HTF opinion)
+# A 5m lean AGAINST a clear HTF trend keeps only this fraction of its strength. Agreement
+# is NOT rewarded (no inflation) until outcome tracking shows it earns it.
+HTF_COUNTER_TREND_FACTOR = 0.7
+HTF_LEVEL_NEAR_ATR = 0.25         # within this many 1h-ATRs of a level = "testing" it
+ASIA_RANGE_START_HOUR = 6         # Dhaka — Asia Open
+ASIA_RANGE_END_HOUR = 13          # Dhaka — end of Asia Close (Pre-London starts)
+
 # ── XAU spread / liquidity awareness (invariant #5) ──────────────────────────
 # PAXG's bid/ask comes from Binance's free <sym>@bookTicker stream. Subscribed for
 # gold ONLY — BTC's book ticks hundreds of times a second and its spread is never the

@@ -44,6 +44,10 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
         return None
     if btc_price <= 0 or xau_price <= 0:
         return None
+
+    def _htf(snap: dict) -> str | None:     # accuracy #3: HTF label at prediction time
+        return (snap.get("htf") or {}).get("label")
+
     liquidity = state.get("xau_liquidity") or {}
     market = state.get("xau_market") or {}
     raw = state.get("xau_bias_raw") or {}
@@ -59,12 +63,14 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "strength": state.get("btc_bias_strength"),
             "price": btc_price,
             "stale": bool(btc.get("is_stale")),
+            "htf": _htf(btc),
         },
         "xau": {
             "bias": state.get("xau_bias"),
             "strength": state.get("xau_bias_strength"),
             "price": xau_price,
             "stale": bool(xau.get("is_stale")),
+            "htf": _htf(xau),
             "liquidity": liquidity.get("status"),
             # accuracy #7: spot-gold session + the pre-suppression read, so the
             # suppressed closed-market signal can still be graded separately.
@@ -131,6 +137,15 @@ def forward_index(
 # ═════════════════════════════════════════════════════════════════════════════
 # Grading
 # ═════════════════════════════════════════════════════════════════════════════
+def htf_alignment(sign: int | None, htf_label: str | None) -> str | None:
+    """with / against / flat for a directional call vs the HTF trend (None if unknown)."""
+    if sign is None or htf_label not in ("UP", "DOWN", "FLAT"):
+        return None
+    if htf_label == "FLAT":
+        return "flat"
+    return "with" if (htf_label == "UP") == (sign > 0) else "against"
+
+
 def classify(edge_pct: float, flat_pct: float) -> str:
     """hit / miss / flat for a directional call's signed edge."""
     if edge_pct > flat_pct:
@@ -189,6 +204,7 @@ def grade_records(
                     row["bias"] = a0.get("bias_raw")
                     row["strength"] = a0.get("strength_raw")
                 sign = _SIGN.get(row["bias"])
+                row["htf_alignment"] = htf_alignment(sign, a0.get("htf"))
                 if sign is not None:
                     row["edge"] = sign * ret
                     row["result"] = classify(row["edge"], flat_pct[asset])
@@ -261,6 +277,8 @@ def summarize(rows: list[dict], bands: tuple, min_samples: int) -> dict:
                 "by_strength": group(lambda r: _band_label(r["strength"], bands)),
                 "by_session": group(lambda r: r["session_name"]),
                 "by_stance": group(lambda r: r["stance"]),
+                # accuracy #3: does trading WITH the 1h/4h trend actually beat against?
+                "by_htf": group(lambda r: r.get("htf_alignment")),
                 "weekend": _stats([r for r in directional if r["weekend"]], min_samples),
                 "weekday": _stats([r for r in directional if not r["weekend"]], min_samples),
                 # Suppressed raw reads while spot gold was shut (XAU only) — evidence
@@ -306,6 +324,8 @@ def format_report(summary: dict, n_records: int, days: int) -> str:
                 lines.append(_fmt_stats(f"strength {band}", s))
             for stance, s in block["by_stance"].items():
                 lines.append(_fmt_stats(f"stance {stance}", s))
+            for align, s in block.get("by_htf", {}).items():
+                lines.append(_fmt_stats(f"HTF {align}", s))
             lines.append(_fmt_stats("weekend", block["weekend"]))
             if block["closed_market_raw"]["n"]:
                 lines.append(_fmt_stats("spot closed (raw)", block["closed_market_raw"]))

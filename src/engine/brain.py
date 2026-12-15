@@ -51,6 +51,7 @@ from config.settings import (
     CAUTION_MINUTES,
     CVD_MIN_MAGNITUDE_BY_SYMBOL,
     DHAKA_TZ,
+    HTF_COUNTER_TREND_FACTOR,
     NEWS_MEDIUM_MINUTES,
     STANDDOWN_MINUTES,
     XAU_SYMBOL,
@@ -209,11 +210,31 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
     else:
         bias = _BEARISH
 
+    # Accuracy #3 — higher-timeframe context. A 5m lean AGAINST a clear 1h/4h trend
+    # keeps only HTF_COUNTER_TREND_FACTOR of its strength (and can fall to NEUTRAL);
+    # agreement is named but not rewarded. Absent htf (no 1h bars yet) → unchanged.
+    extras: list[str] = []
+    htf = snapshot.get("htf") or None
+    if htf and htf.get("label") in ("UP", "DOWN"):
+        trend_word = "uptrend" if htf["label"] == "UP" else "downtrend"
+        with_trend = (htf["label"] == "UP") == (score > 0)
+        if bias != _NEUTRAL and not with_trend:
+            strength = round(strength * HTF_COUNTER_TREND_FACTOR)
+            if strength < BIAS_NEUTRAL_BAND:
+                bias = _NEUTRAL
+            extras.append(f"against the 1h/4h {trend_word}")
+        elif bias != _NEUTRAL:
+            extras.append(f"with the 1h/4h {trend_word}")
+    levels = snapshot.get("levels") or {}
+    if levels.get("context"):
+        extras.append(levels["context"][0])
+
     reason = _bias_reason(
         vwap_sig, mom_sig, trend_sig, flow_sig,
         change_1h, change_24h,
         is_neutral=(bias == _NEUTRAL),
         is_stale=is_stale,
+        extras=extras,
     )
     return {"bias": bias, "strength": strength, "reason": reason}
 
@@ -227,6 +248,7 @@ def _bias_reason(
     change_24h: float,
     is_neutral: bool,
     is_stale: bool,
+    extras: list[str] | None = None,
 ) -> str:
     """Plain-English reason naming the 2–3 signals that drive the bias.
 
@@ -259,6 +281,8 @@ def _bias_reason(
     parts = [text for _contrib, text in fragments[:3]]
 
     reason = ", ".join(parts) if parts else "flat across signals"
+    if extras:                       # accuracy #3: HTF trend + key-level context
+        reason += " · " + ", ".join(extras)
     if is_neutral:
         reason += " — no clear lean"
     if is_stale:

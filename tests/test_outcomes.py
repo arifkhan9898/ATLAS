@@ -36,7 +36,8 @@ def test_build_prediction_record_shape_and_cold_start():
              "xau": {"price": 4000.0, "is_stale": True},
              "xau_liquidity": {"status": "THIN"}}
     r = oc.build_prediction_record(state, T0)
-    assert r["btc"] == {"bias": "BULLISH", "strength": 64, "price": 100000.0, "stale": False}
+    assert r["btc"] == {"bias": "BULLISH", "strength": 64, "price": 100000.0, "stale": False,
+                        "htf": None}
     assert r["xau"]["stale"] is True and r["xau"]["liquidity"] == "THIN"
     assert r["weekend"] is False
     state["btc"]["price"] = 0
@@ -191,3 +192,20 @@ def test_closed_market_rows_graded_raw_but_kept_out_of_published():
 def test_legacy_records_without_market_field_count_as_published():
     rows = _grade([rec(0, 100.0), rec(60, 100.5)])
     assert all(r["published"] for r in rows)
+
+
+# ── accuracy #3: HTF alignment bucket ────────────────────────────────────────
+def test_htf_alignment_classification():
+    assert oc.htf_alignment(1, "UP") == "with"
+    assert oc.htf_alignment(-1, "UP") == "against"
+    assert oc.htf_alignment(1, "FLAT") == "flat"
+    assert oc.htf_alignment(None, "UP") is None and oc.htf_alignment(1, None) is None
+
+
+def test_by_htf_bucket():
+    a, b = rec(0, 100.0), rec(60, 101.0)
+    a["btc"]["htf"] = "DOWN"                 # bullish call against a downtrend
+    rows = _grade([a, b])
+    summ = oc.summarize(rows, ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
+    assert summ["btc"]["60"]["by_htf"]["against"]["hits"] == 1
+    assert "HTF against" in oc.format_report(summ, 2, 14)

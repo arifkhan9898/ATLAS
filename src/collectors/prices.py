@@ -47,6 +47,9 @@ from config.settings import (
     BTC_SYMBOL,
     CVD_SESSION_ANCHOR,
     DHAKA_TZ,
+    HTF_INTERVAL,
+    HTF_KLINE_LIMIT,
+    HTF_REFRESH_SECONDS,
     KLINE_INTERVAL,
     KLINE_SEED_LIMIT,
     KLINE_SEED_LIMIT_BY_SYMBOL,
@@ -64,6 +67,7 @@ from config.settings import (
 # window boundary at which CVD session-anchors. session.py imports nothing from
 # collectors, so this is a one-directional dependency (no import cycle).
 from src.engine.session import current_window_open
+from src.engine.structure import build_structure
 
 logger = logging.getLogger(__name__)
 
@@ -342,6 +346,9 @@ class AssetState:
     best_bid: float | None = None
     best_ask: float | None = None
     book_time: datetime | None = None
+    # Accuracy #3: 1h candles (REST, refreshed every HTF_REFRESH_SECONDS) for the 1h/4h
+    # trend + previous-day levels. Empty until the first fetch → htf None (honest).
+    htf_klines: list = field(default_factory=list)
 
 
 class PriceCollector:
@@ -389,6 +396,7 @@ class PriceCollector:
         on a drop, so without it that symbol would stay cold until one happened).
         """
         repair = asyncio.create_task(self._seed_repair_loop())
+        htf = asyncio.create_task(self._htf_refresh_loop())
         try:
             while not self._stop:
                 try:
@@ -409,7 +417,8 @@ class PriceCollector:
                 await asyncio.sleep(delay)
         finally:
             repair.cancel()
-            await asyncio.gather(repair, return_exceptions=True)
+            htf.cancel()
+            await asyncio.gather(repair, htf, return_exceptions=True)
 
     async def _seed_repair_loop(self) -> None:
         """Background self-heal for a symbol left COLD by a failed initial REST seed.
@@ -448,6 +457,42 @@ class PriceCollector:
                 raise
             except Exception as exc:  # noqa: BLE001 — the repair loop must never die
                 logger.warning("Seed-repair cycle error: %r", exc)
+
+    # ── Higher-timeframe series (accuracy #3) ────────────────────────────────
+    async def _fetch_htf(self, client, symbol: str, state: AssetState) -> bool:
+        """Fetch the 1h series for one symbol (walks the REST hosts). True on success.
+
+        Never raises: a failure leaves the previous series in place (structure keeps
+        working off slightly older 1h bars) or empty (htf None).
+        """
+        params = {"symbol": symbol, "interval": HTF_INTERVAL, "limit": HTF_KLINE_LIMIT}
+        for url in BINANCE_REST_KLINES_URLS:
+            try:
+                resp = await client.get(url, params=params)
+                resp.raise_for_status()
+                rows = resp.json()
+                state.htf_klines = [_parse_rest_kline(r) for r in rows]
+                return True
+            except Exception as exc:  # noqa: BLE001 — next host
+                logger.debug("HTF host %s failed for %s: %r", _rest_host_label(url), symbol, exc)
+        logger.warning("HTF (1h) fetch failed for %s on all hosts", symbol)
+        return False
+
+    async def _refresh_htf_all(self) -> None:
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=BINANCE_REST_TIMEOUT) as client:
+                for symbol, state in self._assets.items():
+                    await self._fetch_htf(client, symbol, state)
+        except Exception as exc:  # noqa: BLE001 — structure is enrichment, never fatal
+            logger.warning("HTF refresh cycle error: %r", exc)
+
+    async def _htf_refresh_loop(self) -> None:
+        """Fetch the 1h series now, then every HTF_REFRESH_SECONDS (never dies)."""
+        while not self._stop:
+            await self._refresh_htf_all()
+            await asyncio.sleep(HTF_REFRESH_SECONDS)
 
     # ── Seeding (REST) ───────────────────────────────────────────────────────
     async def _seed_all(self) -> None:
@@ -653,6 +698,8 @@ class PriceCollector:
                 "spark": [],
                 "cvd": 0.0,   # no candles yet → no derivable CVD
                 "spread_bps": self._spread_bps(state, now),
+                "htf": None,
+                "levels": None,
                 "is_stale": True,
                 "last_update": last_update,
             }
@@ -688,6 +735,11 @@ class PriceCollector:
             cvd_klines = klines
         cvd = compute_kline_cvd(cvd_klines)
 
+        # Accuracy #3: 1h/4h trend + key levels (pure; None-safe without 1h bars).
+        structure = build_structure(
+            list(state.htf_klines), klines, current, now, current_window_open(now)
+        )
+
         return {
             "price": current,
             "change_1h": change_1h,
@@ -698,6 +750,8 @@ class PriceCollector:
             "spark": build_sparkline(klines, SPARK_POINTS),
             "cvd": cvd,                  # EXTENSION (§5-additive): kline-derived, gap-proof
             "spread_bps": self._spread_bps(state, now),  # EXTENSION: None = unknown/untracked
+            "htf": structure["htf"],        # EXTENSION (#3): 1h/4h trend or None
+            "levels": structure["levels"],  # EXTENSION (#3): PDH/PDL, Asia range, session open
             "is_stale": is_stale,        # EXTENSION (§5-additive)
             "last_update": last_update,  # Dhaka-aware ISO
         }
