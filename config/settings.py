@@ -140,6 +140,9 @@ SURPRISE_CONVICTION_TIERS: tuple[tuple[float, str, float], ...] = (
 )
 # How far back a released event is considered a "recent reaction" for the dashboard.
 SURPRISE_RECENT_WINDOW_MINUTES = 120
+# T4 follow-up: post-release reactions at these conviction levels are PUSHED once to
+# Telegram + Discord (BEAT stays dashboard/feed-only — a modest miss isn't worth a ping).
+EVENT_REACTION_PUSH_LEVELS: tuple[str, ...] = ("STRONG", "SHOCK")
 
 # ── News scoring (CLAUDE.md §8) ──────────────────────────────────────────────
 ALERT_SCORE_MIN = 4        # score >= this (out of 5) → immediate Telegram + Discord alert

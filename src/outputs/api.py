@@ -81,11 +81,13 @@ from src.engine.session import get_day_schedule
 from src.engine.surprise import compute_event_surprise
 from src.outputs.discord import check_discord_config_loud
 from src.outputs.telegram import (
+    check_and_send_event_reactions,
     check_and_send_pre_event,
     check_and_send_stance_change,
     check_telegram_config_loud,
     load_sent_pre_event_ids,
     maybe_send_catchup_brief,
+    reaction_key,
     schedule_morning_brief,
 )
 
@@ -839,6 +841,7 @@ def _build_current_state(app: FastAPI) -> dict:
     ]
     state["active_alerts"] = merge_event_reactions(state["active_alerts"], reactions)
     state["event_reaction"] = reactions[-1] if reactions else None
+    state["event_reactions"] = reactions   # full list — drives the one-shot push
 
     # ── H2: a released Tier-1 SHOCK caps the stance at CAUTIOUS (post-print whipsaw). ──
     state = clamp_stance_for_surprise(state, reactions)
@@ -910,6 +913,10 @@ async def _rebuild_loop(app: FastAPI) -> None:
             # off the cockpit is otherwise never told the desk should stand down.
             app.state.last_stance = await check_and_send_stance_change(
                 state["stance"], state, app.state.last_stance
+            )
+            # T4 follow-up: push each STRONG/SHOCK post-release read once.
+            await check_and_send_event_reactions(
+                state.get("event_reactions", []), app.state.sent_reaction_keys
             )
         except asyncio.CancelledError:
             raise
@@ -1012,6 +1019,7 @@ async def lifespan(app: FastAPI):
     # (past ids pruned), so a restart mid-warning-window doesn't re-send a warning.
     app.state.sent_pre_event_ids = load_sent_pre_event_ids(_now_dhaka())
     app.state.last_stance = None           # LC1: last stance pushed (None = don't alert yet)
+    app.state.sent_reaction_keys = set()   # T4 follow-up: reactions already pushed
 
     # Quiet the benign Windows Proactor reset spam (page reloads / StrictMode churn)
     # without hiding real loop errors. Harmless on non-Windows loops too.
@@ -1063,6 +1071,11 @@ async def lifespan(app: FastAPI):
         # Seed the LC1 baseline from the startup stance so the first REAL change is what
         # gets pushed (never an alert just for coming online).
         app.state.last_stance = app.state.holder.get()["stance"]
+        # Silent-seed the reaction push: reactions already visible at boot were (or
+        # should have been) pushed by the previous process — never re-push on restart.
+        app.state.sent_reaction_keys = {
+            reaction_key(r) for r in app.state.holder.get().get("event_reactions", [])
+        }
         logger.info("First AtlasState built — server ready to serve.")
 
         # ── 7. ONE shared scheduler for BOTH periodic jobs (calendar + morning brief). ──

@@ -191,7 +191,11 @@ export default function App() {
               <SessionTimeline schedule={state.day_schedule} />
             </div>
             <div style={{ flex: "1 1 280px" }}>
-              <EventTimeline events={state.today_events} nextEventMinutes={state.next_event_minutes} />
+              <EventTimeline
+                events={state.today_events}
+                nextEventMinutes={state.next_event_minutes}
+                reactions={state.event_reactions}
+              />
             </div>
             <div style={{ flex: "1.2 1 280px" }}>
               <AlertFeed alerts={state.active_alerts} />

@@ -294,4 +294,7 @@ def compute_event_surprise(event: dict) -> dict | None:
         "xau_dir": xau_dir,
         "divergence": divergence,
         "phrase": phrase,
+        # Identity (additive) — lets callers dedup a reaction across rebuild cycles.
+        "event_id": event.get("event_id"),
+        "datetime_dhaka": dt_str,
     }

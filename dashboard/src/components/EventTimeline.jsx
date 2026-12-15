@@ -3,8 +3,12 @@ import { C, TIER_COLOR, DIR_ARROW, DIR_COLOR, fmtMin } from "../theme.js";
 // EventTimeline — today's events from state.today_events (the Step-1 enrichment).
 // tier → dot/badge colour; btc_dir/xau_dir → §8 arrows; status drives emphasis:
 // "next" is highlighted (it's the Tier-1 the brain counts down to), "done" dimmed.
-export default function EventTimeline({ events, nextEventMinutes }) {
+// `reactions` (T4 follow-up) = state.event_reactions — the graded actual-vs-forecast
+// read of a just-released event, marked on its row (HOT/COLD + conviction level).
+export default function EventTimeline({ events, nextEventMinutes, reactions }) {
   const list = Array.isArray(events) ? events : [];
+  const reactionFor = (ev) =>
+    (Array.isArray(reactions) ? reactions : []).find((r) => r.name === ev.name && r.time === ev.time);
 
   if (list.length === 0) {
     return (
@@ -47,7 +51,7 @@ export default function EventTimeline({ events, nextEventMinutes }) {
           const isNext = ev.status === "next";
           const isDone = ev.status === "done";
           return (
-            <div key={`${ev.name}-${ev.time}-${i}`} style={{ display: "flex", gap: 10, opacity: isDone ? 0.4 : 1 }}>
+            <div key={`${ev.name}-${ev.time}-${i}`} style={{ display: "flex", gap: 10, opacity: isDone && !reactionFor(ev) ? 0.4 : 1 }}>
               {/* timeline track */}
               <div style={{ display: "flex", flexDirection: "column", alignItems: "center", width: 16 }}>
                 <div
@@ -88,6 +92,28 @@ export default function EventTimeline({ events, nextEventMinutes }) {
                   {dirBadge("BTC", ev.btc_dir)}
                   {dirBadge("XAU", ev.xau_dir)}
                   {isDone && <span style={{ fontSize: 8, color: C.dim, fontFamily: "monospace" }}>RELEASED</span>}
+                  {(() => {
+                    const r = reactionFor(ev);
+                    if (!r) return null;
+                    const col = r.level === "SHOCK" ? C.red : C.amber;
+                    return (
+                      <span
+                        title={r.phrase}
+                        style={{
+                          fontSize: 8,
+                          fontFamily: "monospace",
+                          fontWeight: 700,
+                          color: col,
+                          border: `1px solid ${col}88`,
+                          borderRadius: 3,
+                          padding: "1px 4px",
+                        }}
+                      >
+                        {r.hot_cold} · {r.level}
+                        {r.divergence ? " · DIVERGENCE" : ""}
+                      </span>
+                    );
+                  })()}
                   {isNext && (
                     <span style={{ fontSize: 8, color: tierCol, fontFamily: "monospace", fontWeight: 700 }}>
                       NEXT · IN {fmtMin(nextEventMinutes)}

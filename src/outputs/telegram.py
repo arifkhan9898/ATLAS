@@ -44,6 +44,7 @@ from config.settings import (
     BRIEF_SEND_MAX_ATTEMPTS,
     BTC_SYMBOL,
     DHAKA_TZ,
+    EVENT_REACTION_PUSH_LEVELS,
     MORNING_BRIEF_HOUR,
     MORNING_BRIEF_LEAD_MINUTES,
     MORNING_BRIEF_MINUTE,
@@ -875,6 +876,69 @@ async def check_and_send_stance_change(
     if should_push_stance_change(last_stance, new_stance):
         await send_stance_change_alert(last_stance, new_stance, state)
     return new_stance
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Post-release reaction push (T4 follow-up) — the graded actual-vs-forecast read
+# ═════════════════════════════════════════════════════════════════════════════
+def reaction_key(reaction: dict) -> str:
+    """Stable identity for one released event's reaction (event_id|release time)."""
+    return f"{reaction.get('event_id') or reaction.get('name')}|{reaction.get('datetime_dhaka')}"
+
+
+def should_push_event_reaction(reaction: dict, sent_keys: set) -> bool:
+    """Push once, and only for STRONG/SHOCK conviction (BEAT/INLINE stay feed-only)."""
+    return (
+        reaction.get("level") in EVENT_REACTION_PUSH_LEVELS
+        and reaction_key(reaction) not in sent_keys
+    )
+
+
+def format_event_reaction_alert(reaction: dict) -> str:
+    """Plain-text post-release read (both channels): the graded print + §8 legs + action."""
+    level = reaction.get("level", "")
+    lines = [
+        "📊 ATLAS POST-RELEASE READ" + (" — SHOCK" if level == "SHOCK" else ""),
+        f"{reaction.get('name', 'event')} printed {reaction.get('time', '')} Dhaka",
+        reaction.get("phrase", ""),
+    ]
+    if reaction.get("divergence"):
+        lines.append("DIVERGENCE — BTC and XAU expected to move in OPPOSITE directions.")
+    if level == "SHOCK":
+        lines.append("SHOCK print — stance capped at CAUTIOUS; expect whipsaw.")
+    lines += [
+        "Confirmation, not a trigger: wait for the 3rd candle before acting.",
+        "ATLAS · advisory only",
+    ]
+    return "\n".join(lines)
+
+
+async def check_and_send_event_reactions(reactions: list[dict], sent_keys: set) -> int:
+    """Push each new STRONG/SHOCK reaction once to Telegram + Discord. Never raises.
+
+    ``sent_keys`` is caller-owned (app.state), silent-seeded at startup with the
+    reactions already visible so a restart never re-pushes. Returns how many went out.
+    """
+    sent = 0
+    for reaction in reactions or []:
+        try:
+            if not should_push_event_reaction(reaction, sent_keys):
+                continue
+            text = format_event_reaction_alert(reaction)
+            tg_ok = await send_telegram_message(html_escape(text), label="Event Reaction")
+            dc_ok = await send_discord_message(text)
+            sent_keys.add(reaction_key(reaction))
+            record_alert({
+                "type": "EVENT_REACTION",
+                "delivered": tg_ok or dc_ok,
+                "channels": {"telegram": tg_ok, "discord": dc_ok},
+                "headline": reaction.get("phrase", ""),
+                "level": reaction.get("level"),
+            })
+            sent += int(tg_ok or dc_ok)
+        except Exception as exc:  # noqa: BLE001 — one bad reaction never breaks the loop
+            logger.warning("event reaction push failed (%r) — skipped", exc)
+    return sent
 
 
 def brief_delivered_today(now: datetime) -> bool:
