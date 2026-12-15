@@ -366,6 +366,21 @@ NEWS_DIRECTION_NEGATORS: tuple[str, ...] = (
 # data/ (gitignored).
 ALERT_LOG_PATH = str(_PROJECT_ROOT / "data" / "alerts_log.jsonl")
 ALERT_LOG_MAX_BYTES = 5 * 1024 * 1024   # audit P4: rotate the JSONL past this (~5 MB).
+
+# ── Outcome tracking (accuracy measurement — is ATLAS actually right?) ───────
+# Every OUTCOME_SAMPLE_MINUTES the rebuild loop logs the stance + both biases + prices
+# (one JSONL line, monthly files). Forward returns are resolved FROM THE LOG ITSELF
+# (the record ~h later), so grading needs no extra fetch. Observation only — never on
+# the decision path. Used to calibrate the bias weights / thresholds from evidence.
+OUTCOME_LOG_DIR = str(_PROJECT_ROOT / "data" / "outcomes")
+OUTCOME_SAMPLE_MINUTES = 5
+OUTCOME_HORIZONS_MIN: tuple[int, ...] = (60, 240)   # + "session" (to the window's end)
+OUTCOME_MATCH_TOLERANCE_MINUTES = 3   # a forward record must land within ±this of t+h
+# A forward move inside ±this % is "flat" — neither a hit nor a miss (noise band).
+OUTCOME_FLAT_PCT_BY_SYMBOL: dict[str, float] = {BTC_SYMBOL: 0.10, XAU_SYMBOL: 0.05}
+OUTCOME_STRENGTH_BANDS: tuple[tuple[int, int], ...] = ((20, 40), (40, 60), (60, 80), (80, 101))
+OUTCOME_MIN_SAMPLES = 30              # buckets below this are flagged "low sample"
+OUTCOME_REPORT_DAYS = 14
                                         # On overflow the current file rolls to a single
                                         # ".1" backup and a fresh file starts, so disk is
                                         # bounded to ~2× this and reads stay bounded too.

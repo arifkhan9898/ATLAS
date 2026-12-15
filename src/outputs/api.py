@@ -81,6 +81,7 @@ from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
 from src.engine.surprise import compute_event_surprise
 from src.outputs.discord import check_discord_config_loud
+from src.outputs.outcome_log import build_outcome_report, maybe_record_prediction
 from src.outputs.telegram import (
     check_and_send_event_reactions,
     check_and_send_pre_event,
@@ -917,6 +918,11 @@ async def _rebuild_loop(app: FastAPI) -> None:
             app.state.last_stance = await check_and_send_stance_change(
                 state["stance"], state, app.state.last_stance
             )
+            # Outcome tracking: log one prediction per sample slot (observation only,
+            # never raises) so the bias/stance can be graded against what price did.
+            app.state.last_outcome_bucket = maybe_record_prediction(
+                state, _now_dhaka(), app.state.last_outcome_bucket
+            )
             # T4 follow-up: push each STRONG/SHOCK post-release read once.
             await check_and_send_event_reactions(
                 state.get("event_reactions", []), app.state.sent_reaction_keys
@@ -1023,6 +1029,7 @@ async def lifespan(app: FastAPI):
     app.state.sent_pre_event_ids = load_sent_pre_event_ids(_now_dhaka())
     app.state.last_stance = None           # LC1: last stance pushed (None = don't alert yet)
     app.state.sent_reaction_keys = set()   # T4 follow-up: reactions already pushed
+    app.state.last_outcome_bucket = None   # outcome tracking: last sample slot written
 
     # Quiet the benign Windows Proactor reset spam (page reloads / StrictMode churn)
     # without hiding real loop errors. Harmless on non-Windows loops too.
@@ -1194,6 +1201,15 @@ def create_app() -> FastAPI:
                 content={**state, "stale_state": True, "seconds_since_state_update": age},
             )
         return JSONResponse(content=state)
+
+    @app.get("/api/outcomes")
+    async def get_outcomes(days: int = 14):
+        """Accuracy report: graded stance/bias predictions over the last ``days`` (1–90).
+
+        File reads run off the event loop so a large log never stalls the heartbeat.
+        """
+        days = max(1, min(90, days))
+        return await asyncio.to_thread(build_outcome_report, _now_dhaka(), days)
 
     @app.get("/api/health")
     async def get_health(request: Request):

@@ -45,7 +45,7 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
 ## DOMAIN INVARIANTS — NEVER VIOLATE
 
 > These are the load-bearing truths of ATLAS. Every one below was verified against
-> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **714
+> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **729
 > passing**, see item 7). A
 > `✅ CONFIRMED` invariant is currently true and must stay true. A `⚠️ DRIFTED` /
 > `⚠️ PARTIAL` invariant is where the stated rule and the code have diverged — treat
@@ -129,8 +129,8 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
    convention, gap-proof across reconnect)
    ([src/collectors/prices.py:97-116](src/collectors/prices.py#L97-L116)). Never invert.
 
-7. **Test baseline.** The suite stands at **714 passed, 1 skipped**
-   (`python -m pytest -q`, run 2026-12-15). Record any regression against **714**. The
+7. **Test baseline.** The suite stands at **729 passed, 1 skipped**
+   (`python -m pytest -q`, run 2026-12-15). Record any regression against **729**. The
    one skip is `test_live_env_chat_id_is_deliverable`, which skips only when there is
    no `.env` and no Telegram secret at all (fresh clone / CI); on a box with a `.env`
    it runs and must pass. (History: 254 at Session 7, 438 at 2026-07-01, 686 at the
@@ -215,11 +215,13 @@ atlas/
 │   ├── engine/
 │   │   ├── session.py         # Module 4 — Dhaka session clock + quality
 │   │   ├── scorer.py          # news impact scoring (1–5)
+│   │   ├── outcomes.py        # pure grading of logged predictions (accuracy)
 │   │   └── brain.py           # Module 5 — synthesizer → AtlasState
 │   │
 │   ├── outputs/
 │   │   ├── telegram.py        # Module 7a — 3 alert types
 │   │   ├── discord.py         # Module 7b — webhook alerts
+│   │   ├── outcome_log.py     # prediction log (data/outcomes) + /api/outcomes report
 │   │   └── api.py             # Module 6 — FastAPI + WebSocket server
 │   │
 │   └── main.py                # orchestrator — wires everything, runs scheduler
@@ -474,6 +476,7 @@ At the end of each session, update the "Progress Log" below.
 | Breaking-news coverage gaps (GAP-1/2/3) | ✅ done | Closed the 3 `xfail` tripwires from the historical replay (Addendum-3 Finding C). **GAP-1** — `"airstrikes"` (plural) added to `TIER_1_KEYWORDS` + the geopolitical direction theme + `_TIER1_EVENT_GROUP`, so a real geo shock ("launches airstrikes on…") scores 4 and reads XAU-bullish. **GAP-2** — `"spot bitcoin etf"`/`"spot etf"` added to `TIER_1_KEYWORDS`, plus a verb-proximity rule in `infer_news_direction` (new `_ETF_APPROVE_VERBS`/`_ETF_DENY_VERBS`) so "SEC approves spot Bitcoin ETF" (non-adjacent verb) scores 4 AND reads BTC-bullish — denial verbs checked first so a rejection reads bearish, not approval. **GAP-3** — the hack direction theme gained `hacked`/`hacks`/`stolen`/`theft`/`heist`, so an exchange hack infers the §8 BTC↓/XAU↑ (flight to safety), not Mixed/Mixed. `xfail` markers removed (now real passing tests) + an ETF-denial mirror added. **Full suite 653 passed/3 xfailed → 657 passed, 0 xfailed, 0 failures.** All `test_scorer.py` exclusion/precedence guards still green (no false positives). |
 | Brief per-channel retry + delivery-gap notice | ✅ done | Root-caused the 2026-07-03 live incident (EC2): the 05:58 Morning Brief landed on Discord but not Telegram — the Telegram POST hit the full `TELEGRAM_TIMEOUT` (15s httpx timeout, empty-string exception in the log) and the A4 retry never fired because it only triggered on a TOTAL both-channel failure (`if tg_ok or dc_ok: break` — Discord's success suppressed Telegram's retries). **Fix 1 — per-channel retry:** new `_send_with_retry` helper; each channel independently retries up to `BRIEF_SEND_MAX_ATTEMPTS` (run concurrently via `asyncio.gather`), gated on its OWN structural config validity (Discord now gets the same invalid-creds single-attempt gate Telegram had, via `validate_discord_config`). **Fix 2 — delivery-gap notice:** when exactly one channel misses the brief after retries, pure `format_partial_brief_notice` (plain text, no HTML chars — parse-mode-safe on both channels) is pushed through the channel that DID work, and the alert-log record gains `partial: true` + `notice_sent` (additive fields). `tests/test_brief_robustness.py` rewritten to the per-channel contract: incident regression (Telegram down → full retry budget spent + notice on Discord), mirror direction, both-fail (no notice, honest record), invalid-creds single attempt per channel, pure notice tests. **Full suite 680 → 686 passed, 0 failures.** Ops finding from the same investigation (not code): the EC2 box runs ATLAS in tmux from `/home/ubuntu/Bots/ATLAS` while `atlas.service` (enabled, inactive) points at `/home/ubuntu/atlas` — a reboot would silently switch checkouts; consolidate. |
 | Gap-closing pass (2026-12-15) | ✅ done | Branch `claude/nifty-dirac-vugi9j`. **(1) 2027 fallback calendar** — the hardcoded list ended 2026-12-23 (M4 tripwire firing): new `config/events_2027.py` from the official Fed (revised 2026-11-12: Dec meeting → Nov 16-17; Oct 26-27 strategy-only, no decision → omitted), BLS (CPI/NFP) and BEA (PCE + GDP Advance, now same-day) schedules, DST-correct (US DST 2027: Mar 14 – Nov 7); PPI omitted (2027 dates unconfirmed); `calendar._HARDCODED_EVENTS` seeds both years; tripwire reads the merged list. **(2)** chat-id live guard skips only with no `.env` and no secrets. **(3) A7** — pre-event warning names every Tier-1 in the same slot (`simultaneous_tier1_events`; GDP+PCE collide under BEA's same-day release), all marked warned. **(6) Invariant #5** — PAXG `bookTicker` spread → `xau_liquidity` + `clamp_stance_for_xau_spread` + dashboard SPREAD cell. **(8) T4 follow-up** — STRONG/SHOCK post-release reads pushed once to Telegram + Discord (`check_and_send_event_reactions`, keyed `event_id|release time`, silent-seeded at boot) + HOT/COLD·level badge on the event timeline. **(7) DXY/US10Y** — new `src/collectors/macro.py` (pure parsers + `fresh_value` honesty gate → None once older than ~3 refresh cycles), primed at startup (15s cap), 5m/15m jobs on the shared scheduler; US10Y needs `FRED_API_KEY`. Not live-verifiable from the dev container (Yahoo/FRED/Binance hosts not allowlisted there) — verify on EC2. **(4)** Runbook §8b: one-checkout consolidation for the tmux-vs-systemd path split + outbound host list. Dashboard rebuilt. **Full suite 684 passed/2 failed → 714 passed, 1 skipped, 0 failures.** |
+| Outcome tracking (accuracy #1) | ✅ done | First step of the accuracy roadmap: ATLAS had never measured whether its stance/bias was right (weights 35/25/25/15 and thresholds were hand-picked; the historical replay explicitly could not grade the price bias). **Record:** every `OUTCOME_SAMPLE_MINUTES` (5) the rebuild loop appends one prediction (stance, session, news risk, weekend, per-asset bias/strength/price/stale, XAU liquidity) to `data/outcomes/YYYY-MM.jsonl` via `src/outputs/outcome_log.py` — failure-isolated, never on the decision path. **Grade (pure `src/engine/outcomes.py`):** forward prices resolved FROM THE LOG (record nearest t+1h / t+4h within ±3 min, or the last record of the same contiguous session window; in-progress sessions, gaps and stale prices are skipped); directional call → hit / miss / flat (per-asset flat band BTC 0.10% / XAU 0.05%), hit rate excludes flats, mean signed edge %, naive always-long baseline on the same records, buckets by strength band / session / stance / weekend, low-sample flag (<30). **Read:** `GET /api/outcomes?days=N` (1–90, off-loop) and `python -m src.outputs.outcome_log [days]`. Calibration (re-fitting weights/thresholds walk-forward) needs 2–4 weeks of live logs first. +15 tests (`tests/test_outcomes.py`); **full suite 714 → 729 passed, 1 skipped.** |
 
 ---
 
