@@ -246,7 +246,7 @@ locked-down VPCs): `data-api.binance.vision` + `api.binance.com` (REST seed) / `
 bookTicker spread), `fapi.binance.com` (BTC perp funding / OI / long-short — optional, the bias
 ignores it when unreachable), `nfs.faireconomy.media` (calendar), the 10 RSS feed hosts,
 `api.telegram.org`, `discord.com`, and the OPTIONAL macro sources
-`query1.finance.yahoo.com` (DXY + GC=F gold futures for the PAXG peg check) and `api.stlouisfed.org` (US10Y — needs a free
+`query1.finance.yahoo.com` (DXY + GC=F gold futures for the PAXG peg check), `api.bls.gov` (CPI/NFP actuals at release) and `api.stlouisfed.org` (US10Y — needs a free
 `FRED_API_KEY` in `.env`; without it US10Y just shows "—").
 
 ## Troubleshooting

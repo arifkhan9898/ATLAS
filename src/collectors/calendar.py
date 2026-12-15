@@ -548,6 +548,27 @@ def get_last_tier1_event(
     return (event, minutes_since)
 
 
+# Accuracy #9 — actuals that arrived from BLS before the calendar feed carried them.
+# Keyed "name|datetime_dhaka"; applied only where the feed's own actual is still empty,
+# so the feed always wins once it catches up. Bounded: pruned to the last 64.
+_actual_overrides: dict[str, str] = {}
+
+
+def set_actual_override(key: str, actual: str) -> None:
+    """Record a faster actual (BLS) for one release."""
+    _actual_overrides[key] = actual
+    while len(_actual_overrides) > 64:
+        _actual_overrides.pop(next(iter(_actual_overrides)))
+
+
+def _with_override(e: dict) -> dict:
+    if e.get("actual") in (None, ""):
+        key = f"{e.get('name')}|{e.get('datetime_dhaka')}"
+        if key in _actual_overrides:
+            return {**e, "actual": _actual_overrides[key], "actual_source": "BLS"}
+    return e
+
+
 def get_recent_released_events(
     now: datetime | None = None, within_minutes: int = 120
 ) -> list[dict]:
@@ -569,7 +590,7 @@ def get_recent_released_events(
 
     released = [
         e
-        for e in _calendar_cache
+        for e in map(_with_override, _calendar_cache)
         if e.get("actual") not in (None, "")
         and window_start <= _parse(e["datetime_dhaka"]) <= now
     ]

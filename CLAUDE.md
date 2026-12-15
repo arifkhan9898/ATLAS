@@ -45,7 +45,7 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
 ## DOMAIN INVARIANTS — NEVER VIOLATE
 
 > These are the load-bearing truths of ATLAS. Every one below was verified against
-> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **819
+> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **825
 > passing**, see item 7). A
 > `✅ CONFIRMED` invariant is currently true and must stay true. A `⚠️ DRIFTED` /
 > `⚠️ PARTIAL` invariant is where the stated rule and the code have diverged — treat
@@ -129,12 +129,12 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
    convention, gap-proof across reconnect)
    ([src/collectors/prices.py:97-116](src/collectors/prices.py#L97-L116)). Never invert.
 
-7. **Test baseline.** The suite stands at **819 passed, 1 skipped**
-   (`python -m pytest -q`, run 2026-12-15). Record any regression against **819**. The
+7. **Test baseline.** The suite stands at **825 passed, 1 skipped**
+   (`python -m pytest -q`, run 2026-12-15). Record any regression against **825**. The
    one skip is `test_live_env_chat_id_is_deliverable`, which skips only when there is
    no `.env` and no Telegram secret at all (fresh clone / CI); on a box with a `.env`
    it runs and must pass. (History: 254 at Session 7, 438 at 2026-07-01, 686 at the
-   2026-07-03 brief-retry fix, 777 after accuracy #5, 787 after #4, 796 after #6, 802 after #8, 807 after #11, 812 after #12.)
+   2026-07-03 brief-retry fix, 777 after accuracy #5, 787 after #4, 796 after #6, 802 after #8, 807 after #11, 812 after #12, 819 after #10.)
 
 8. **`TELEGRAM_CHAT_ID` deliverability — ✅ RESOLVED & GUARDED (was flagged OPEN).**
    Re-measured 2026-07-01 (CRITICAL-tier fix pass): the earlier "75 characters" was a
@@ -213,6 +213,7 @@ atlas/
 │   │   ├── macro.py           # optional DXY (Yahoo) + US10Y (FRED) enrichment + DXY trend
 │   │   ├── derivatives.py     # BTC perp funding / OI / long-short (Binance fapi)
 │   │   ├── gold_ref.py        # PAXG peg check vs COMEX gold futures (Yahoo GC=F)
+│   │   ├── bls.py             # CPI / NFP actuals from the BLS API at release time
 │   │   └── enrichment.py      # attaches the optional blocks to the price snapshots
 │   │
 │   ├── engine/
@@ -323,6 +324,7 @@ ELSE                                → CAUTIOUS
 | PAXG bid/ask (spread) | Binance WS (`bookTicker`, gold only) | websocket | real-time |
 | BTC funding / OI / L-S (optional) | Binance USDⓈ-M `fapi.binance.com` | httpx (`src/collectors/derivatives.py`) | 5 min |
 | Gold futures GC=F (PAXG peg check, optional) | Yahoo Finance `GC=F` | httpx (`src/collectors/gold_ref.py`) | 5 min |
+| CPI / NFP actuals (optional, faster) | BLS public API v2 (optional free `BLS_API_KEY`) | httpx (`src/collectors/bls.py`) | 2 min, only in a release window |
 | DXY (optional) | Yahoo Finance `DX-Y.NYB` | httpx (`src/collectors/macro.py`) | 5 min |
 | US10Y (optional) | FRED API (`DGS10`, needs free `FRED_API_KEY`) | httpx (`src/collectors/macro.py`) | 15 min |
 
@@ -497,6 +499,7 @@ At the end of each session, update the "Progress Log" below.
 | Path-to-AGGRESSIVE checklist (accuracy #11) | ✅ done | "Why am I only CAUTIOUS?" had no direct answer. Pure `api.build_aggressive_checklist(state)` runs AFTER every clamp (so it explains the FINAL stance) → `state['aggressive_checklist']` = 7 ticked items (session GREEN · no Tier-1 within 4h / news LOW · volatility ≤ `ATR_SPIKE_PERCENTILE` via the same `_desk_volatility` brain uses · a non-NEUTRAL bias > `BIAS_STRONG` · live data · no DANGER alert · no stand-down flag), each with a live detail, plus `met`/`total`/`all_met`, and `held_by` = the binding stance reason when everything is met but a post-brain guard (spread, XAU-only, divergence…) still holds CAUTIOUS. Advisory only — never moves the stance. **Dashboard:** new `AggressiveChecklist.jsx` chip row under the StanceBar (✓/✗, detail on hover, dims with the feed). +5 tests (`tests/test_aggressive_checklist.py`). **Full suite 802 → 807 passed, 1 skipped.** |
 | Evening review (accuracy #12) | ✅ done | ATLAS told the trader what to do but never how its calls went. New `src/outputs/review.py`: daily at `EVENING_REVIEW_HOUR:MINUTE` (23:40 Dhaka, NY Close) on the shared scheduler it grades TODAY's logged predictions (+1h and to-session-end hit rate + mean edge per asset, small-sample flagged), adds a rolling `EVENING_REVIEW_ROLLING_DAYS`=14 +1h line against the always-long baseline, the stance time share (pure `stance_share`), and today's alert counts by type with an undelivered warning (pure `alert_counts` over the alert log). Pure `format_evening_review` → Telegram HTML, Discord gets the plain-text mirror; the send is recorded as `EVENING_REVIEW` in the alert log; `send_evening_review` never raises. +5 tests (`tests/test_evening_review.py`). **Full suite 807 → 812 passed, 1 skipped.** |
 | News-score calibration (accuracy #10) | ✅ done | The 1–5 headline score and §8 direction table were never checked against price. **Record:** `news.poll_once` now logs every FRESH, non-seed headline scoring ≥ `NEWS_LOG_MIN_SCORE`=2 (score, tier, source, inferred BTC/XAU direction, theme, alert_eligible, seen_at) to `data/news_scored/YYYY-MM.jsonl` via `src/outputs/news_log.py` — failure-isolated, after the gate decision, never on the alert path. **Grade (pure `src/engine/news_calibration.py`):** prices come from the outcome log (nearest non-stale sample within `NEWS_CAL_MATCH_TOLERANCE_MINUTES`=5 of seen_at and of +30/+60m, `NEWS_CAL_HORIZONS`); per asset/horizon/score → mean \|move\| and `vs_base` (÷ the unconditional mean \|move\| of every window in the period — >1 means that score finds movers), plus hit rate / mean edge for bullish/bearish calls (outcome flat bands). **Read:** `GET /api/news-calibration?days=N` (1–90, off-loop) and `python -m src.outputs.news_log [days]`. Measurement only — scoring unchanged until the data argues for it. Test isolation via `conftest._isolate_news_log`. +7 tests (`tests/test_news_calibration.py`). **Full suite 812 → 819 passed, 1 skipped.** |
+| BLS actuals at release (accuracy #9) | ✅ done | The T4 surprise read waited ~30 min for the feed's `actual`. New `src/collectors/bls.py` (BLS public API v2, six series: CPI SA/NSA, core SA/NSA, total nonfarm, unemployment; optional `BLS_API_KEY`). Pure `parse_bls_response` (M13 annuals skipped) → `compute_values` formats feed-identical strings (CPI/Core m/m and y/y to 0.1%, NFP change as `227K`, unemployment `4.2%`) each tagged with its reference month; `match_series_key` maps feed titles; `resolve_actuals` applies a value ONLY when its month = release month − 1 (`expected_period`) — last month's print can never pass as today's. `refresh_bls_actuals` runs every `BLS_POLL_SECONDS`=120 but makes NO call unless a covered release is inside [release, +`BLS_RELEASE_WINDOW_MINUTES`=20] with an empty actual. Results go into a bounded calendar overlay (`calendar.set_actual_override`, keyed name\|datetime since CPI m/m and Core CPI m/m share an event_id) applied by `get_recent_released_events` only where the feed's own actual is empty (`actual_source: "BLS"`), so surprise / reaction push / stance guard all see it minutes earlier and the feed wins once it catches up. bls.gov not reachable from the dev container — verify on EC2 at the next CPI/NFP. +6 tests (`tests/test_bls_actuals.py`). **Full suite 819 → 825 passed, 1 skipped.** |
 
 ---
 

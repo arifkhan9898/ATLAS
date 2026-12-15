@@ -74,6 +74,7 @@ from src.collectors.calendar import (
 from src.collectors.derivatives import refresh_derivatives, schedule_derivatives_refresh
 from src.collectors.gold_ref import refresh_gold_ref, schedule_gold_ref_refresh
 from src.outputs.review import schedule_evening_review
+from src.collectors.bls import schedule_bls_refresh
 from src.collectors.enrichment import enrich_snapshots
 from src.collectors.macro import get_macro_snapshot, refresh_all as refresh_macro, schedule_macro_refresh
 from src.collectors.news import (
@@ -1204,6 +1205,7 @@ async def lifespan(app: FastAPI):
             scheduler, lambda: app.state.collector.closes(XAU_SYMBOL)
         )
         schedule_evening_review(scheduler)                   # 23:40 self-review digest
+        schedule_bls_refresh(scheduler)                      # CPI/NFP actuals at release (idle otherwise)
         scheduler.start()
         app.state.scheduler = scheduler
         logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")

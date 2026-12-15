@@ -181,6 +181,15 @@ NEWS_CAL_HORIZONS = (30, 60)              # minutes after the headline was first
 NEWS_CAL_MATCH_TOLERANCE_MINUTES = 5      # nearest outcome-log sample within ± this
 NEWS_CAL_REPORT_DAYS = 30
 
+# Accuracy #9 — faster CPI / jobs actuals from the BLS public API (free; v2 with an
+# optional BLS_API_KEY in .env raises the daily quota from 25 to 500 calls). Only
+# polled inside a short window after a CPI / NFP release whose `actual` is still empty,
+# so a normal day makes zero calls. The faireconomy feed fills `actual` ~30 min late.
+BLS_API_URL = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
+BLS_POLL_SECONDS = 120          # cadence inside the window
+BLS_RELEASE_WINDOW_MINUTES = 20  # poll from release time to +20 min, then give up
+BLS_FETCH_TIMEOUT = 10.0
+
 # ── Price collector (CLAUDE.md §6, Session 2 — prices.py) ────────────────────
 # Binance market-data plumbing. PAXGUSDT is the XAUUSD proxy (§2). All values are
 # named here so prices.py carries no magic numbers (§11).
