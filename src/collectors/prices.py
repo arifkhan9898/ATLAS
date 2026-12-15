@@ -52,6 +52,8 @@ from config.settings import (
     KLINE_SEED_LIMIT_BY_SYMBOL,
     SEED_REPAIR_INTERVAL,
     SPARK_POINTS,
+    SPREAD_STALE_SECONDS,
+    SPREAD_SYMBOLS,
     STALE_SECONDS,
     WS_STALE_SECONDS,
     WS_BACKOFF_BASE,
@@ -181,6 +183,18 @@ def compute_vwap(klines: list[Kline]) -> float:
     if total_volume == 0:
         return 0.0
     return weighted_sum / total_volume
+
+
+def compute_spread_bps(bid: float | None, ask: float | None) -> float | None:
+    """Bid/ask spread in basis points of the mid: ``(ask − bid) / mid × 10 000``.
+
+    Returns None for a missing, non-positive or crossed (ask < bid) quote — an
+    unusable book is UNKNOWN, never a fabricated "tight" spread (invariant #5).
+    """
+    if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
+        return None
+    mid = (bid + ask) / 2.0
+    return (ask - bid) / mid * 10_000.0
 
 
 def compute_change_pct(current: float, reference: float) -> float:
@@ -323,6 +337,11 @@ class AssetState:
     # (that's the honest startup state); it only trips once the tape was alive then went
     # silent > WS_STALE_SECONDS.
     last_ws_message_time: datetime | None = None
+    # Invariant #5: best bid/ask from <sym>@bookTicker (SPREAD_SYMBOLS only) + when it
+    # last updated, so a frozen quote is never reported as a current spread.
+    best_bid: float | None = None
+    best_ask: float | None = None
+    book_time: datetime | None = None
 
 
 class PriceCollector:
@@ -499,6 +518,8 @@ class PriceCollector:
             low = sym.lower()
             parts.append(f"{low}@aggTrade")
             parts.append(f"{low}@kline_{KLINE_INTERVAL}")
+            if sym in SPREAD_SYMBOLS:
+                parts.append(f"{low}@bookTicker")   # invariant #5: gold spread
         return f"{BINANCE_WS_BASE}?streams={'/'.join(parts)}"
 
     async def _consume(self) -> None:
@@ -543,6 +564,8 @@ class PriceCollector:
                 self._on_trade(state, data)
             elif kind.startswith("kline"):
                 self._on_kline(state, data)
+            elif kind == "bookTicker":
+                self._on_book(state, data, now)
             else:
                 return
             # ANY successfully handled message (trade OR kline) proves liveness.
@@ -567,6 +590,20 @@ class PriceCollector:
         a read always reflects the latest candle without recomputing on every tick.
         """
         _upsert_kline(state.klines, _parse_ws_kline(data["k"]))
+
+    def _on_book(self, state: AssetState, data: dict, now: datetime) -> None:
+        """bookTicker → best bid/ask (``b`` / ``a``) for the spread (invariant #5)."""
+        state.best_bid = float(data["b"])
+        state.best_ask = float(data["a"])
+        state.book_time = now
+
+    def _spread_bps(self, state: AssetState, now: datetime) -> float | None:
+        """Current spread in bps, or None when untracked / no quote / quote too old."""
+        if state.book_time is None or (
+            (now - state.book_time).total_seconds() > SPREAD_STALE_SECONDS
+        ):
+            return None
+        return compute_spread_bps(state.best_bid, state.best_ask)
 
     # ── Snapshot (sync, readable any time) ───────────────────────────────────
     def snapshot(self, symbol: str) -> dict:
@@ -615,6 +652,7 @@ class PriceCollector:
                 "above_vwap": False,
                 "spark": [],
                 "cvd": 0.0,   # no candles yet → no derivable CVD
+                "spread_bps": self._spread_bps(state, now),
                 "is_stale": True,
                 "last_update": last_update,
             }
@@ -659,6 +697,7 @@ class PriceCollector:
             "above_vwap": current > vwap,
             "spark": build_sparkline(klines, SPARK_POINTS),
             "cvd": cvd,                  # EXTENSION (§5-additive): kline-derived, gap-proof
+            "spread_bps": self._spread_bps(state, now),  # EXTENSION: None = unknown/untracked
             "is_stale": is_stale,        # EXTENSION (§5-additive)
             "last_update": last_update,  # Dhaka-aware ISO
         }

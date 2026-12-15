@@ -213,6 +213,16 @@ SEED_REPAIR_INTERVAL = 60  # background self-heal cadence (seconds): re-seed any
 # brain stays sign-only (BTC/PAXG magnitudes differ ~20×).
 CVD_SESSION_ANCHOR = True
 
+# ── XAU spread / liquidity awareness (invariant #5) ──────────────────────────
+# PAXG's bid/ask comes from Binance's free <sym>@bookTicker stream. Subscribed for
+# gold ONLY — BTC's book ticks hundreds of times a second and its spread is never the
+# binding constraint. Gold liquidity thins outside London; a wide spread means real
+# slippage on the proxy, so it is surfaced (alert + cockpit) and stops an XAU-driven
+# AGGRESSIVE. Thresholds are a v1 first cut — tune from live spread_bps readings.
+SPREAD_SYMBOLS = [XAU_SYMBOL]
+XAU_SPREAD_WIDE_BPS = 8.0     # spread_bps strictly above this = THIN gold liquidity
+SPREAD_STALE_SECONDS = 60     # a book quote older than this is not trusted (→ UNKNOWN)
+
 # ── Live economic calendar (CLAUDE.md §6, Session 5 — calendar.py) ────────────
 # CALENDAR_FEED_URL is the ONE external dependency this module adds. The
 # hardcoded config/events_2026.py fallback fully covers its absence — calendar.py

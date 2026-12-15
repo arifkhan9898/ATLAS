@@ -43,7 +43,9 @@ function BiasBar({ strength, bias }) {
 //   • `dimmed` (connection not live, or globally stale) desaturates the whole panel.
 //   • the snapshot's OWN is_stale flag (Session 2 guard) badges THIS asset "stale"
 //     even when the connection is live — so a frozen price is never read as current.
-export default function AssetPanel({ label, snap, accent, bias, biasStrength, biasReason, dimmed }) {
+// `liquidity` (optional, XAU only — invariant #5): {status, spread_bps, in_london}
+// from the PAXG bookTicker. UNKNOWN renders "—", never a fabricated tight spread.
+export default function AssetPanel({ label, snap, accent, bias, biasStrength, biasReason, dimmed, liquidity }) {
   const s = snap || {};
   const assetStale = Boolean(s.is_stale);
   const notCurrent = dimmed || assetStale;
@@ -159,6 +161,28 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
             {aboveVwap ? "ABOVE ▲" : "BELOW ▼"}
           </div>
         </div>
+        {liquidity && (
+          <div
+            title={liquidity.status === "THIN" ? "Thin gold book — expect slippage" : "Live PAXG bid/ask spread"}
+            style={{ flex: 1, background: C.surface, borderRadius: 6, padding: "6px 8px" }}
+          >
+            <div style={{ fontSize: 8, color: C.muted, fontFamily: "monospace", letterSpacing: 1.5, marginBottom: 3 }}>
+              SPREAD
+            </div>
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                fontFamily: "monospace",
+                color: liquidity.status === "THIN" ? C.red : liquidity.status === "NORMAL" ? C.green : C.muted,
+              }}
+            >
+              {typeof liquidity.spread_bps === "number"
+                ? `${liquidity.spread_bps.toFixed(1)}bp${liquidity.status === "THIN" ? " THIN" : ""}`
+                : "—"}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -58,6 +58,7 @@ from config.settings import (
     STARTUP_READY_TIMEOUT,
     STATE_REBUILD_SECONDS,
     SURPRISE_RECENT_WINDOW_MINUTES,
+    XAU_SPREAD_WIDE_BPS,
     XAU_SYMBOL,
 )
 from src.collectors.calendar import (
@@ -490,6 +491,60 @@ def clamp_stance_for_xau_only(
     return state
 
 
+def assess_xau_liquidity(
+    spread_bps: float | None, session_name: str, wide_bps: float
+) -> dict:
+    """Invariant #5: classify PAXG liquidity from the live bid/ask spread. Pure.
+
+    ``status`` is THIN when the spread is wider than ``wide_bps``, NORMAL when not,
+    UNKNOWN when there is no trustworthy quote (never a fabricated NORMAL).
+    ``in_london`` says whether the current session window is a London one — gold's
+    deep-liquidity hours — so the alert can say *why* it is thin.
+    """
+    in_london = "London" in (session_name or "")
+    if spread_bps is None:
+        status = "UNKNOWN"
+    elif spread_bps > wide_bps:
+        status = "THIN"
+    else:
+        status = "NORMAL"
+    return {
+        "status": status,
+        "spread_bps": None if spread_bps is None else round(spread_bps, 2),
+        "in_london": in_london,
+    }
+
+
+def clamp_stance_for_xau_spread(
+    state: dict, liquidity: dict, xau_strength: int, bias_strong: int, now: datetime
+) -> dict:
+    """Invariant #5: a THIN gold book warns and stops an XAU-driven AGGRESSIVE.
+
+    A wide PAXG spread is real slippage on the proxy (most often outside London). It
+    always adds a WARNING alert naming the spread, and — when the AGGRESSIVE leans on a
+    strong XAU bias — caps the stance at CAUTIOUS. A BTC-only AGGRESSIVE is untouched
+    (the alert tells the trader to skip gold). Escalate-only.
+    """
+    if liquidity.get("status") != "THIN":
+        return state
+    where = "inside London" if liquidity.get("in_london") else "outside London"
+    msg = (
+        f"XAU spread wide — {liquidity['spread_bps']} bps ({where}): gold liquidity "
+        "thin, expect slippage on PAXG — size down or skip XAU"
+    )
+    alerts = list(state.get("active_alerts", []))
+    if msg not in {a.get("msg") for a in alerts}:
+        alerts.append({"type": "WARNING", "time": f"{now:%H:%M}", "msg": msg})
+    state["active_alerts"] = alerts
+    if state.get("stance") == "AGGRESSIVE" and xau_strength > bias_strong:
+        _raise_stance_floor(
+            state, "CAUTIOUS",
+            f"XAU spread {liquidity['spread_bps']} bps — thin gold book ({where}), "
+            "no AGGRESSIVE on an XAU lean",
+        )
+    return state
+
+
 def clamp_stance_for_medium_news(state: dict) -> dict:
     """Cap AGGRESSIVE when the news-risk gauge already reads MEDIUM (audit L3).
 
@@ -798,6 +853,15 @@ def _build_current_state(app: FastAPI) -> dict:
     state = clamp_stance_for_xau_only(
         state, state.get("btc_bias_strength", 0), state.get("xau_bias_strength", 0),
         BIAS_STRONG,
+    )
+
+    # ── Invariant #5: gold spread awareness — a THIN PAXG book (live bookTicker
+    #        spread) warns and stops an XAU-driven AGGRESSIVE. Escalate-only. ──
+    state["xau_liquidity"] = assess_xau_liquidity(
+        xau_snap.get("spread_bps"), state.get("session_name", ""), XAU_SPREAD_WIDE_BPS
+    )
+    state = clamp_stance_for_xau_spread(
+        state, state["xau_liquidity"], state.get("xau_bias_strength", 0), BIAS_STRONG, now
     )
 
     # ── L3: align the stance with the MEDIUM news gauge (no AGGRESSIVE with a Tier-1
