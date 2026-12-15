@@ -4,12 +4,14 @@ import { C, QUALITY_COLOR, RISK_COLOR, fmt, fmtSigned } from "../theme.js";
 // dominance, Fear & Greed, and a funding rate; those are NOT produced by the
 // backend, so they're replaced with real fields. Every cell shows a real value or
 // "—" — never a fabricated number.
-//   DXY / US10Y : optional enrichment (None this session → "—")
+//   DXY / US10Y : optional enrichment (Yahoo / FRED DGS10). The backend drops a value
+//                 to None once its last good fetch is too old → "—", never frozen.
+//                 Hover shows the as-of stamp (US10Y is a daily close).
 //   BTC/XAU CVD : real per-asset order flow from the Session 2 collector (XAU = PAXG).
 //                 Both series are tracked independently and session-anchored.
 //   SESSION     : session_quality      NEWS RISK : news_risk_level
 //   CONNECTION  : the live socket status (honesty, same as the banner)
-export default function MacroStrip({ dxy, us10y, cvd, xauCvd, sessionQuality, newsRiskLevel, status, isStale }) {
+export default function MacroStrip({ dxy, us10y, macroAsOf, cvd, xauCvd, sessionQuality, newsRiskLevel, status, isStale }) {
   let connColor = C.muted;
   let connText = "CONNECTING";
   if (status === "disconnected") {
@@ -30,8 +32,8 @@ export default function MacroStrip({ dxy, us10y, cvd, xauCvd, sessionQuality, ne
   const xauCvdColor = typeof xauCvd === "number" ? (xauCvd >= 0 ? C.green : C.red) : C.muted;
 
   const items = [
-    { label: "DXY", val: typeof dxy === "number" ? fmt(dxy) : "—", color: typeof dxy === "number" ? C.text : C.dim },
-    { label: "US10Y", val: typeof us10y === "number" ? `${fmt(us10y)}%` : "—", color: typeof us10y === "number" ? C.text : C.dim },
+    { label: "DXY", title: macroAsOf?.dxy ? `as of ${macroAsOf.dxy}` : "unavailable", val: typeof dxy === "number" ? fmt(dxy) : "—", color: typeof dxy === "number" ? C.text : C.dim },
+    { label: "US10Y", title: macroAsOf?.us10y ? `daily close ${macroAsOf.us10y}` : "unavailable (needs FRED_API_KEY)", val: typeof us10y === "number" ? `${fmt(us10y)}%` : "—", color: typeof us10y === "number" ? C.text : C.dim },
     { label: "BTC CVD", val: fmtSigned(cvd), color: cvdColor },
     { label: "XAU CVD", val: fmtSigned(xauCvd), color: xauCvdColor },
     { label: "SESSION", val: sessionQuality || "—", color: QUALITY_COLOR[sessionQuality] || C.muted },
@@ -53,6 +55,7 @@ export default function MacroStrip({ dxy, us10y, cvd, xauCvd, sessionQuality, ne
       {items.map((it, i) => (
         <div
           key={it.label}
+          title={it.title}
           style={{
             flex: "1 1 120px",
             padding: "7px 14px",

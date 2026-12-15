@@ -70,6 +70,7 @@ from src.collectors.calendar import (
     refresh_calendar,
     schedule_calendar_refresh,
 )
+from src.collectors.macro import get_macro_snapshot, refresh_all as refresh_macro, schedule_macro_refresh
 from src.collectors.news import (
     get_feed_status,
     get_recent_alerts,
@@ -791,15 +792,17 @@ def _build_current_state(app: FastAPI) -> dict:
 
     The single point where a new state is assembled: read both snapshots, call
     build_atlas_state (Session 3), then merge in the recent breaking-news alerts so
-    the dashboard feed carries them too (brain.py untouched). dxy/us10y stay None
-    this session — optional enrichment that the dashboard renders cleanly absent
-    (CLAUDE.md §6).
+    the dashboard feed carries them too (brain.py untouched). dxy/us10y come from the
+    optional macro collector (Yahoo / FRED) — None when unavailable or too old, which
+    the dashboard renders cleanly as "—" (CLAUDE.md §6).
     """
     collector: PriceCollector = app.state.collector
     now = _now_dhaka()
     btc_snap = collector.snapshot(BTC_SYMBOL)
     xau_snap = collector.snapshot(XAU_SYMBOL)
-    state = build_atlas_state(now, btc_snap, xau_snap, dxy=None, us10y=None)
+    macro = get_macro_snapshot(now)        # optional enrichment, fresh-gated
+    state = build_atlas_state(now, btc_snap, xau_snap, dxy=macro["dxy"], us10y=macro["us10y"])
+    state["macro_as_of"] = {"dxy": macro["dxy_as_of"], "us10y": macro["us10y_as_of"]}
     exhausted = calendar_horizon_exhausted(now)
 
     # ── C2: calendar-horizon guard. If the cache has no forward events, the stance
@@ -1066,6 +1069,13 @@ async def lifespan(app: FastAPI):
         await poll_once(first_pass=True)
         logger.info("News store silent-seeded (0 alerts on the backlog).")
 
+        # ── 5b. Prime the OPTIONAL macro enrichment (DXY / US10Y). Bounded + isolated:
+        #        a slow or dead Yahoo/FRED must never delay or break startup. ──
+        try:
+            await asyncio.wait_for(refresh_macro(), timeout=15)
+        except Exception:  # noqa: BLE001 — optional source (CLAUDE.md §6)
+            logger.warning("macro enrichment prime failed — continuing without it")
+
         # ── 6. Build the FIRST AtlasState synchronously → /api/state & /ws never see None. ──
         app.state.holder.set(_build_current_state(app))
         # Seed the LC1 baseline from the startup stance so the first REAL change is what
@@ -1081,6 +1091,7 @@ async def lifespan(app: FastAPI):
         # ── 7. ONE shared scheduler for BOTH periodic jobs (calendar + morning brief). ──
         scheduler = schedule_calendar_refresh()              # fresh Dhaka-tz scheduler…
         schedule_morning_brief(app.state.collector, scheduler)  # …both jobs on the same one
+        schedule_macro_refresh(scheduler)                    # DXY 5m / US10Y 15m (optional)
         scheduler.start()
         app.state.scheduler = scheduler
         logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")

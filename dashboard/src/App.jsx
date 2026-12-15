@@ -109,6 +109,7 @@ export default function App() {
       <MacroStrip
         dxy={state?.dxy}
         us10y={state?.us10y}
+        macroAsOf={state?.macro_as_of}
         cvd={btc.cvd}
         xauCvd={xau.cvd}
         sessionQuality={state?.session_quality}

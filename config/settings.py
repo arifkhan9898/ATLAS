@@ -226,6 +226,20 @@ SPREAD_SYMBOLS = [XAU_SYMBOL]
 XAU_SPREAD_WIDE_BPS = 8.0     # spread_bps strictly above this = THIN gold liquidity
 SPREAD_STALE_SECONDS = 60     # a book quote older than this is not trusted (→ UNKNOWN)
 
+# ── Macro enrichment: DXY + US10Y (CLAUDE.md §5/§6 — OPTIONAL) ──────────────
+# DXY from Yahoo's free chart endpoint, US10Y (DGS10) from FRED (free key, optional).
+# The system works without either: a failed / missing / too-old value is None and the
+# cockpit shows "—" (never a frozen number presented as current).
+DXY_URL = "https://query1.finance.yahoo.com/v8/finance/chart/DX-Y.NYB?interval=5m&range=1d"
+FRED_OBS_URL = "https://api.stlouisfed.org/fred/series/observations"
+FRED_SERIES_US10Y = "DGS10"
+DXY_REFRESH_MINUTES = 5          # §6 refresh cadence
+US10Y_REFRESH_MINUTES = 15       # §6 refresh cadence
+MACRO_FETCH_TIMEOUT = 10.0       # seconds per HTTP call
+# A value whose last SUCCESSFUL fetch is older than ~3 refresh cycles is dropped to None.
+DXY_MAX_AGE_MINUTES = 3 * DXY_REFRESH_MINUTES
+US10Y_MAX_AGE_MINUTES = 3 * US10Y_REFRESH_MINUTES
+
 # ── Live economic calendar (CLAUDE.md §6, Session 5 — calendar.py) ────────────
 # CALENDAR_FEED_URL is the ONE external dependency this module adds. The
 # hardcoded config/events_2026.py fallback fully covers its absence — calendar.py
