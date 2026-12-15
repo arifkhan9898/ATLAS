@@ -380,6 +380,13 @@ class PriceCollector:
     def symbols(self) -> list[str]:
         return list(self._symbols)
 
+    def closes(self, symbol: str) -> list[tuple[int, float]]:
+        """[(open_time ms, close)] of the held 5m candles (read-only copy; accuracy #8)."""
+        state = self._assets.get(symbol)
+        if state is None:
+            return []
+        return [(int(k["open_time"]), float(k["close"])) for k in list(state.klines)]
+
     def stop(self) -> None:
         """Request a graceful stop of the run loop (checked between reconnects)."""
         self._stop = True

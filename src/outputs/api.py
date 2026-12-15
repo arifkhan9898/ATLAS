@@ -71,6 +71,7 @@ from src.collectors.calendar import (
     schedule_calendar_refresh,
 )
 from src.collectors.derivatives import refresh_derivatives, schedule_derivatives_refresh
+from src.collectors.gold_ref import refresh_gold_ref, schedule_gold_ref_refresh
 from src.collectors.enrichment import enrich_snapshots
 from src.collectors.macro import get_macro_snapshot, refresh_all as refresh_macro, schedule_macro_refresh
 from src.collectors.news import (
@@ -564,6 +565,18 @@ def add_crowding_alert(alerts: list[dict], deriv: dict | None, now: datetime) ->
     return [*alerts, {"type": "WARNING", "time": f"{now:%H:%M}", "msg": msg}]
 
 
+def add_depeg_alert(alerts: list[dict], peg: dict | None, now: datetime) -> list[dict]:
+    """Append a WARNING when PAXG has left its gold-futures baseline (accuracy #8). Pure."""
+    if not peg or peg.get("status") != "DEPEG":
+        return alerts
+    msg = (f"PAXG off its gold peg: premium {peg['premium_pct']:+.2f}% vs GC=F "
+           f"(normal {peg['baseline_pct']:+.2f}%) — a PAXG move is not a gold move; "
+           f"don't trade XAU off PAXG until it re-converges")
+    if msg in {a.get("msg") for a in alerts}:
+        return alerts
+    return [*alerts, {"type": "WARNING", "time": f"{now:%H:%M}", "msg": msg}]
+
+
 def clamp_stance_for_medium_news(state: dict) -> dict:
     """Cap AGGRESSIVE when the news-risk gauge already reads MEDIUM (audit L3).
 
@@ -891,6 +904,10 @@ def _build_current_state(app: FastAPI) -> dict:
     state["active_alerts"] = add_crowding_alert(
         state["active_alerts"], btc_snap.get("derivatives"), now
     )
+    # ── Accuracy #8: PAXG off its gold peg → a named WARNING (only while spot is open —
+    #    a closed market already publishes XAU NEUTRAL). ──
+    if (state.get("xau_market") or {}).get("open", True):
+        state["active_alerts"] = add_depeg_alert(state["active_alerts"], xau_snap.get("peg"), now)
 
     # ── L3: align the stance with the MEDIUM news gauge (no AGGRESSIVE with a Tier-1
     #        inside ~4h). L5: annotate a divergent dual-strong AGGRESSIVE honestly. ──
@@ -1104,6 +1121,12 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — optional enrichment
             logger.warning("derivatives prime failed — continuing without it")
         try:
+            await asyncio.wait_for(
+                refresh_gold_ref(lambda: app.state.collector.closes(XAU_SYMBOL)), timeout=15
+            )
+        except Exception:  # noqa: BLE001 — optional enrichment
+            logger.warning("PAXG peg prime failed — continuing without it")
+        try:
             await asyncio.wait_for(refresh_macro(), timeout=15)
         except Exception:  # noqa: BLE001 — optional source (CLAUDE.md §6)
             logger.warning("macro enrichment prime failed — continuing without it")
@@ -1125,6 +1148,9 @@ async def lifespan(app: FastAPI):
         schedule_morning_brief(app.state.collector, scheduler)  # …both jobs on the same one
         schedule_macro_refresh(scheduler)                    # DXY 5m / US10Y 15m (optional)
         schedule_derivatives_refresh(scheduler)              # BTC funding / OI / L-S (5m)
+        schedule_gold_ref_refresh(                           # PAXG vs GC=F peg (5m)
+            scheduler, lambda: app.state.collector.closes(XAU_SYMBOL)
+        )
         scheduler.start()
         app.state.scheduler = scheduler
         logger.info("Scheduler started — calendar refresh + 06:00 morning brief armed.")

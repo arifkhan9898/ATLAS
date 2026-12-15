@@ -52,6 +52,7 @@ from config.settings import (
     CVD_MIN_MAGNITUDE_BY_SYMBOL,
     DERIV_CROWDED_FACTOR,
     DXY_CONFLICT_FACTOR,
+    PAXG_DEPEG_FACTOR,
     DHAKA_TZ,
     FLOW_DIVERGENCE_FACTOR,
     HTF_COUNTER_TREND_FACTOR,
@@ -276,6 +277,14 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
             extras.append(f"fighting the dollar ({move})")
         else:
             extras.append(f"dollar confirms ({move})")
+    # Accuracy #8 — PAXG off its peg to gold futures: a PAXG move is not a gold move,
+    # so any gold lean keeps only PAXG_DEPEG_FACTOR of its strength.
+    peg = snapshot.get("peg") or {}
+    if peg.get("status") == "DEPEG" and bias != _NEUTRAL:
+        strength = round(strength * PAXG_DEPEG_FACTOR)
+        if strength < BIAS_NEUTRAL_BAND:
+            bias = _NEUTRAL
+        extras.insert(0, f"PAXG off its gold peg ({peg.get('deviation_pct', 0):+.2f}% vs baseline)")
     levels = snapshot.get("levels") or {}
     if levels.get("context"):
         extras.append(levels["context"][0])

@@ -299,6 +299,19 @@ DXY_TREND_FLAT_PCT = 0.10          # |change| below this = FLAT (no effect)
 DXY_TREND_MAX_LAG_MINUTES = 30     # newest close older than this (DXY shut) → no trend
 DXY_CONFLICT_FACTOR = 0.85
 
+# ── PAXG peg vs COMEX gold futures (accuracy #8) ─────────────────────────────
+# GC=F carries a slowly drifting futures premium over spot, so the check is RELATIVE:
+# the PAXG−GC premium vs its own recent median. A jump ≥ PAXG_DEPEG_PCT means PAXG is
+# not tracking gold → the XAU bias keeps PAXG_DEPEG_FACTOR and a WARNING fires.
+GOLD_REF_URL = "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=5m&range=2d"
+GOLD_REF_REFRESH_MINUTES = 5
+GOLD_REF_MAX_AGE_MINUTES = 3 * GOLD_REF_REFRESH_MINUTES
+GOLD_REF_MAX_LAG_MINUTES = 30    # newest paired bar older than this (futures shut) → None
+PAXG_PEG_MIN_SAMPLES = 24        # ≥2h of paired history before judging
+PAXG_PEG_RECENT_BARS = 3         # premium = mean of the last 3 paired bars
+PAXG_DEPEG_PCT = 0.5             # |premium − baseline| ≥ 0.5% → DEPEG
+PAXG_DEPEG_FACTOR = 0.6
+
 # ── BTC derivatives positioning (accuracy #4) ────────────────────────────────
 # Binance USDⓈ-M futures public REST (free, no key; geo-blocked in the US like spot —
 # the EC2 box is in a non-US region). Polled; a value older than ~3 cycles reads None.

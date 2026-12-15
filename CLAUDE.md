@@ -45,7 +45,7 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
 ## DOMAIN INVARIANTS — NEVER VIOLATE
 
 > These are the load-bearing truths of ATLAS. Every one below was verified against
-> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **796
+> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **802
 > passing**, see item 7). A
 > `✅ CONFIRMED` invariant is currently true and must stay true. A `⚠️ DRIFTED` /
 > `⚠️ PARTIAL` invariant is where the stated rule and the code have diverged — treat
@@ -129,12 +129,12 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
    convention, gap-proof across reconnect)
    ([src/collectors/prices.py:97-116](src/collectors/prices.py#L97-L116)). Never invert.
 
-7. **Test baseline.** The suite stands at **796 passed, 1 skipped**
-   (`python -m pytest -q`, run 2026-12-15). Record any regression against **796**. The
+7. **Test baseline.** The suite stands at **802 passed, 1 skipped**
+   (`python -m pytest -q`, run 2026-12-15). Record any regression against **802**. The
    one skip is `test_live_env_chat_id_is_deliverable`, which skips only when there is
    no `.env` and no Telegram secret at all (fresh clone / CI); on a box with a `.env`
    it runs and must pass. (History: 254 at Session 7, 438 at 2026-07-01, 686 at the
-   2026-07-03 brief-retry fix, 777 after accuracy #5, 787 after #4.)
+   2026-07-03 brief-retry fix, 777 after accuracy #5, 787 after #4, 796 after #6.)
 
 8. **`TELEGRAM_CHAT_ID` deliverability — ✅ RESOLVED & GUARDED (was flagged OPEN).**
    Re-measured 2026-07-01 (CRITICAL-tier fix pass): the earlier "75 characters" was a
@@ -210,7 +210,10 @@ atlas/
 │   │   ├── prices.py          # Module 2 — Binance WS: BTCUSDT + PAXGUSDT
 │   │   ├── calendar.py        # Module 1 — Forex Factory + fallback
 │   │   ├── news.py            # Module 3 — RSS breaking-news scanner
-│   │   └── macro.py           # optional DXY (Yahoo) + US10Y (FRED) enrichment
+│   │   ├── macro.py           # optional DXY (Yahoo) + US10Y (FRED) enrichment + DXY trend
+│   │   ├── derivatives.py     # BTC perp funding / OI / long-short (Binance fapi)
+│   │   ├── gold_ref.py        # PAXG peg check vs COMEX gold futures (Yahoo GC=F)
+│   │   └── enrichment.py      # attaches the optional blocks to the price snapshots
 │   │
 │   ├── engine/
 │   │   ├── session.py         # Module 4 — Dhaka session clock + quality
@@ -315,6 +318,8 @@ ELSE                                → CAUTIOUS
 | Calendar fallback | `config/events_2026.py` | hardcoded | static |
 | Breaking news | 10 RSS feeds: CNBC, CNBC-Econ, MarketWatch, Reuters, Investing, Fed, ForexLive, Investing-Comm (commodities/gold), CoinDesk, Cointelegraph | poll | 2 min |
 | PAXG bid/ask (spread) | Binance WS (`bookTicker`, gold only) | websocket | real-time |
+| BTC funding / OI / L-S (optional) | Binance USDⓈ-M `fapi.binance.com` | httpx (`src/collectors/derivatives.py`) | 5 min |
+| Gold futures GC=F (PAXG peg check, optional) | Yahoo Finance `GC=F` | httpx (`src/collectors/gold_ref.py`) | 5 min |
 | DXY (optional) | Yahoo Finance `DX-Y.NYB` | httpx (`src/collectors/macro.py`) | 5 min |
 | US10Y (optional) | FRED API (`DGS10`, needs free `FRED_API_KEY`) | httpx (`src/collectors/macro.py`) | 15 min |
 
@@ -485,6 +490,7 @@ At the end of each session, update the "Progress Log" below.
 | Order-flow magnitude + CVD divergence (accuracy #5) | ✅ done | The flow vote was CVD SIGN only (a 0.01 BTC net buy weighed the same as a 500 BTC one; PAXG needed a hand-set floor). New pure functions in `src/engine/structure.py` over the 5m candles (same §2 sign: delta = 2·taker_buy − volume): `imbalance_series` = rolling Σdelta/Σvolume over `FLOW_WINDOW_BARS`=12 — scale-free in [-1,+1]; `order_flow` → `signal` = sign(imbalance) × percentile of |imbalance| within the asset's OWN rolling history (self-calibrating per asset; needs `FLOW_MIN_BARS`=48), plus `cvd_divergence` (last 1h vs prior 1h: higher price high on a lower CVD high → BEARISH, lower low on a higher CVD low → BULLISH; CVD gap must be ≥ `FLOW_DIVERGENCE_MIN_FRACTION` of recent volume). Snapshot gains `flow` (additive). **Bias:** the CVD vote now carries magnitude (weight × |signal|); legacy sign rule kept when `flow` is absent; a divergence AGAINST the lean keeps `FLOW_DIVERGENCE_FACTOR`=0.8 (agreement named, not inflated). Session-anchored CVD display unchanged. **Outcomes:** `flow_div` recorded; `by_divergence` (with/against/none) bucket. **Dashboard:** FLOW line (imbalance %, percentile, BEAR/BULL DIV) in the STRUCTURE box. +12 tests (`tests/test_order_flow.py`, outcomes). **Full suite 765 → 777 passed, 1 skipped.** |
 | BTC derivatives positioning (accuracy #4) | ✅ done | Spot-only flow couldn't see leverage crowding. New `src/collectors/derivatives.py` (free Binance USDⓈ-M endpoints on `fapi.binance.com`, no key): `premiumIndex` funding, 5m `openInterestHist` → 1h OI change (`DERIV_OI_LOOKBACK`=12), `globalLongShortAccountRatio`; pure parsers + `assess_crowding` (LONGS when funding ≥ `FUNDING_HOT` 0.05%/8h with OI rising ≥ `OI_RISING_PCT` or L/S ≥ `LS_RATIO_HIGH`; SHORTS mirror at `FUNDING_COLD` / `LS_RATIO_LOW`); `fresh` gate drops a reading older than `DERIV_MAX_AGE_MINUTES` (never shown as current). Refreshed every 5 min on the shared scheduler, primed at startup (15s cap). New `src/collectors/enrichment.py` `enrich_snapshots` attaches `btc['derivatives']` for both the api rebuild and the morning brief. **Bias (brain, still pure):** a BTC lean WITH the crowded side keeps `DERIV_CROWDED_FACTOR`=0.85 ("crowded longs"), against it is named "squeeze fuel" with no boost; api `add_crowding_alert` adds a WARNING. **Outcomes:** `crowding` recorded; `by_crowding` bucket (BTC). **Dashboard:** FUND / OI / L-S / CROWDED line in the BTC STRUCTURE box. Not live-verifiable from the dev container (fapi not allowlisted) — verify on EC2. +10 tests (`tests/test_derivatives.py`, outcomes). **Full suite 777 → 787 passed, 1 skipped.** |
 | DXY trend → gold bias (accuracy #6) | ✅ done | DXY was a display-only number. `src/collectors/macro.py` now keeps the 5m closes from the same Yahoo chart call (pure `parse_yahoo_closes`, nulls skipped) and pure `dxy_trend` → ~2h % change (`DXY_TREND_LOOKBACK_MINUTES`=120) labelled UP/DOWN/FLAT (`DXY_TREND_FLAT_PCT`=0.10); None when the newest print is older than `DXY_TREND_MAX_LAG_MINUTES`=30 (index shut — a stale move is not live) or the fetch itself is past `DXY_MAX_AGE_MINUTES` (`get_dxy_trend`). `enrich_snapshots` attaches `xau['dxy_trend']`. **Bias (brain, still pure):** a gold lean in the SAME direction as a clear DXY move ("fighting the dollar") keeps `DXY_CONFLICT_FACTOR`=0.85; a lean the dollar confirms is named, not inflated; FLAT/absent → unchanged. **Outcomes:** `xau.dxy` recorded; `by_dxy` bucket (with = call agrees with the inverse DXY move). **Dashboard:** DXY cell shows ↑/↓ with the % move in its tooltip. Yahoo not reachable from the dev container — verify on EC2. +9 tests (`tests/test_dxy_trend.py`, outcomes). **Full suite 787 → 796 passed, 1 skipped.** |
+| PAXG peg check (accuracy #8) | ✅ done | XAU = PAXG is a load-bearing assumption (§2 rule 3) that nothing checked. New `src/collectors/gold_ref.py`: Yahoo `GC=F` 5m closes (same Yahoo client/parser as DXY) paired bar-for-bar with the collector's PAXG candles (new read-only `PriceCollector.closes`). Pure `premium_series` + `assess_peg`: futures sit at a drifting carry premium, so the test is RELATIVE — premium = mean of the last `PAXG_PEG_RECENT_BARS`=3 paired bars vs baseline = median of the earlier ones; \|deviation\| ≥ `PAXG_DEPEG_PCT`=0.5% → DEPEG; < `PAXG_PEG_MIN_SAMPLES`=24 → UNKNOWN; newest paired bar older than `GOLD_REF_MAX_LAG_MINUTES`=30 (futures shut) → None; cached read older than `GOLD_REF_MAX_AGE_MINUTES` → None. 5-min job on the shared scheduler + startup prime (15s cap). `enrich_snapshots` attaches `xau['peg']`. **Bias (brain, still pure):** DEPEG → gold lean keeps `PAXG_DEPEG_FACTOR`=0.6, reason leads with "PAXG off its gold peg"; api `add_depeg_alert` WARNING (spot open only). **Outcomes:** `xau.peg` recorded. **Dashboard:** PEG line (premium vs GC, normal, DE-PEGGED in red) on the XAU panel. Yahoo not reachable from the dev container — verify on EC2. +6 tests (`tests/test_paxg_peg.py`). **Full suite 796 → 802 passed, 1 skipped.** |
 
 ---
 

@@ -162,11 +162,12 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
       </div>
 
       {/* Structure (accuracy #3): 1h/4h trend + key levels. Absent → nothing drawn. */}
-      {(s.htf || s.levels || s.flow || s.derivatives) && (() => {
+      {(s.htf || s.levels || s.flow || s.derivatives || s.peg) && (() => {
         const htf = s.htf || {};
         const lv = s.levels || {};
         const fl = s.flow || null;
         const dv = s.derivatives || null;
+        const pg = s.peg || null;
         const arrow = (t) =>
           typeof t !== "number" ? "·" : t > 0.25 ? "▲" : t < -0.25 ? "▼" : "→";
         const tcol = (t) =>
@@ -200,6 +201,18 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
                     {" "}· {fl.divergence === "BEARISH" ? "BEAR" : "BULL"} DIV
                   </span>
                 )}
+              </div>
+            )}
+            {pg && (
+              <div
+                title="PAXG premium over COMEX gold futures (GC=F) vs its own recent median — a jump means PAXG is not tracking gold"
+                style={{ fontSize: 9, fontFamily: "monospace", marginTop: 2,
+                         color: pg.status === "DEPEG" ? C.red : C.muted,
+                         fontWeight: pg.status === "DEPEG" ? 700 : 400 }}
+              >
+                PEG {pg.premium_pct >= 0 ? "+" : ""}{pg.premium_pct}% vs GC
+                {typeof pg.baseline_pct === "number" ? ` (norm ${pg.baseline_pct >= 0 ? "+" : ""}${pg.baseline_pct}%)` : ""}
+                {pg.status === "DEPEG" ? " · DE-PEGGED" : pg.status === "UNKNOWN" ? " · warming up" : ""}
               </div>
             )}
             {dv && (
