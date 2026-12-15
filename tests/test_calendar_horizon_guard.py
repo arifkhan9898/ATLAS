@@ -10,7 +10,7 @@ the maintainer is told to top up the calendar well before production would ever 
 """
 from datetime import datetime, timedelta, timezone
 
-from config import events_2026
+from src.collectors import calendar as cal
 
 DHAKA = timezone(timedelta(hours=6))
 HORIZON_WARN_DAYS = 30
@@ -18,12 +18,12 @@ HORIZON_WARN_DAYS = 30
 
 def test_hardcoded_calendar_has_runway():
     latest = max(
-        datetime.fromisoformat(e["datetime_dhaka"]) for e in events_2026.EVENTS_2026
+        datetime.fromisoformat(e["datetime_dhaka"]) for e in cal._HARDCODED_EVENTS
     )
     now = datetime.now(DHAKA)
     runway_days = (latest - now).days
     assert runway_days > HORIZON_WARN_DAYS, (
-        f"config/events_2026.py runs out in {runway_days} days (newest event "
+        f"The hardcoded calendar runs out in {runway_days} days (newest event "
         f"{latest.date()}). Extend EVENTS_2026 with the next FOMC/CPI/NFP/PCE dates — "
         "C2 keeps exhaustion SAFE at runtime, but the fallback calendar must not lapse."
     )

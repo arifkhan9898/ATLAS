@@ -527,8 +527,8 @@ def test_assembly_aggressive_path_clean_green():
 
 
 def test_assembly_none_safe_no_upcoming_tier1():
-    # After the last 2026 calendar event → get_next_tier1_event returns (None, None).
-    now = datetime(2027, 1, 1, 12, 0, tzinfo=DHAKA)
+    # After the last hardcoded calendar event (2027 file ends 2027-12-22) → (None, None).
+    now = datetime(2028, 1, 3, 12, 0, tzinfo=DHAKA)
     state = brain.build_atlas_state(now, snap(), snap())
     assert state["news_risk_level"] == "LOW"
     assert state["next_event_name"] is None

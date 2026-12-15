@@ -39,7 +39,7 @@ from datetime import date, datetime, timedelta, tzinfo
 
 import pytz
 
-from config import events_2026
+from config import events_2026, events_2027
 from config.settings import (
     BROWSER_USER_AGENT,
     CALENDAR_COUNTRY_FILTER,
@@ -376,7 +376,12 @@ def merge_calendars(
 # The cache is seeded to the HARDCODED list at import time. This is what makes the
 # sync reads work immediately (before any fetch) and forever if the feed never
 # succeeds — the safety net is the DEFAULT, the live feed is the enhancement.
-_HARDCODED_EVENTS: list[dict] = list(events_2026.EVENTS_2026)
+# Every hardcoded year, oldest→newest (M4: add the next year's file here before the
+# horizon tripwire in tests/test_calendar_horizon_guard.py fires).
+_HARDCODED_EVENTS: list[dict] = sorted(
+    [*events_2026.EVENTS_2026, *events_2027.EVENTS_2027],
+    key=lambda e: _parse(e["datetime_dhaka"]),
+)
 _calendar_cache: list[dict] = list(_HARDCODED_EVENTS)
 
 # Last refresh outcome — "live" once a sane feed merges in, "fallback" otherwise.
