@@ -226,6 +226,24 @@ SPREAD_SYMBOLS = [XAU_SYMBOL]
 XAU_SPREAD_WIDE_BPS = 8.0     # spread_bps strictly above this = THIN gold liquidity
 SPREAD_STALE_SECONDS = 60     # a book quote older than this is not trusted (→ UNKNOWN)
 
+# ── Spot-gold market hours (accuracy #7) ─────────────────────────────────────
+# PAXG trades 24/7 on Binance, but the SPOT gold it tracks does not: the OTC/COMEX
+# market closes Fri 17:00 ET → Sun 18:00 ET, takes a daily 17:00–18:00 ET break, and
+# shuts on major US holidays. A PAXG move while spot gold is shut is thin-book drift,
+# not a gold signal — the XAU bias is suppressed to NEUTRAL for those hours.
+SPOT_GOLD_TZ = "America/New_York"          # pytz handles EST/EDT automatically
+SPOT_GOLD_CLOSE_HOUR_ET = 17               # daily close / Friday weekly close
+SPOT_GOLD_OPEN_HOUR_ET = 18                # daily reopen / Sunday weekly open
+# Full-day closures (ET dates). Closed from the PRIOR day's 17:00 ET to the holiday's
+# 18:00 ET (merging into the weekend when the holiday is a Friday). Extend yearly with
+# the calendar file — only dates confirmed as CME metals full closures belong here.
+SPOT_GOLD_HOLIDAYS: tuple[str, ...] = (
+    "2026-12-25",   # Christmas (Fri)
+    "2027-01-01",   # New Year's Day (Fri)
+    "2027-03-26",   # Good Friday
+    "2027-12-24",   # Christmas observed (Dec 25 falls on a Saturday)
+)
+
 # ── Macro enrichment: DXY + US10Y (CLAUDE.md §5/§6 — OPTIONAL) ──────────────
 # DXY from Yahoo's free chart endpoint, US10Y (DGS10) from FRED (free key, optional).
 # The system works without either: a failed / missing / too-old value is None and the

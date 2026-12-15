@@ -176,6 +176,7 @@ export default function App() {
               biasReason={state.xau_bias_reason}
               dimmed={dimmed}
               liquidity={state.xau_liquidity}
+              market={state.xau_market}
             />
             <div style={{ display: "flex", flexDirection: "column", gap: 14, width: 200, flexShrink: 0, ...dimStyle }}>
               <NewsRiskMeter

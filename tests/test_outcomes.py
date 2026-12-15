@@ -158,3 +158,36 @@ def test_api_outcomes_endpoint(tmp_path, monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
     assert body["days"] == 90 and body["records"] == 0
+
+
+# ── accuracy #7: closed spot-gold market ─────────────────────────────────────
+def _closed_xau(minutes, xau_price, raw="BULLISH", open_=False):
+    r = rec(minutes, 100.0, xau_price=xau_price)
+    r["xau"].update({"bias": "NEUTRAL", "strength": 0, "market_open": open_,
+                     "bias_raw": raw, "strength_raw": 70})
+    return r
+
+
+def test_record_carries_market_and_raw_bias():
+    state = {"btc": {"price": 1.0}, "xau": {"price": 1.0}, "xau_bias": "NEUTRAL",
+             "xau_bias_strength": 0, "xau_market": {"open": False},
+             "xau_bias_raw": {"bias": "BEARISH", "strength": 66}}
+    r = oc.build_prediction_record(state, T0)
+    assert r["xau"]["market_open"] is False
+    assert (r["xau"]["bias_raw"], r["xau"]["strength_raw"]) == ("BEARISH", 66)
+
+
+def test_closed_market_rows_graded_raw_but_kept_out_of_published():
+    rows = _grade([_closed_xau(0, 4000.0), _closed_xau(60, 4010.0)])
+    x = next(r for r in rows if r["asset"] == "xau")
+    assert x["published"] is False and x["result"] == "hit" and x["bias"] == "BULLISH"
+    summ = oc.summarize(rows, ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
+    block = summ["xau"]["60"]
+    assert block["all"]["n"] == 0                       # not a published call
+    assert block["closed_market_raw"]["hits"] == 1
+    assert "spot closed (raw)" in oc.format_report(summ, 2, 14)
+
+
+def test_legacy_records_without_market_field_count_as_published():
+    rows = _grade([rec(0, 100.0), rec(60, 100.5)])
+    assert all(r["published"] for r in rows)

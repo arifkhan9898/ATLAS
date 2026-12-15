@@ -31,6 +31,10 @@ from config.settings import (
     SESSION_RED_MINUTES,
     SESSION_WINDOWS,
     SESSION_WINDOWS_US_DST,
+    SPOT_GOLD_CLOSE_HOUR_ET,
+    SPOT_GOLD_HOLIDAYS,
+    SPOT_GOLD_OPEN_HOUR_ET,
+    SPOT_GOLD_TZ,
 )
 
 logger = logging.getLogger(__name__)
@@ -406,3 +410,53 @@ if __name__ == "__main__":  # pragma: no cover
             f"{flag} {w['start']}-{w['end']:<5}  {w['name']:<18}  "
             f"base={w['base_quality']:<6} display={w['display_quality']:<6} {w['status']}"
         )
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Spot-gold market hours (accuracy #7) — is the market PAXG tracks actually open?
+# ═════════════════════════════════════════════════════════════════════════════
+_HOLIDAY_DATES: frozenset[date] = frozenset(date.fromisoformat(d) for d in SPOT_GOLD_HOLIDAYS)
+_GOLD_STEP = timedelta(minutes=5)          # reopen search granularity
+_GOLD_SEARCH_LIMIT = timedelta(days=5)     # longest possible closure (holiday + weekend)
+
+
+def _spot_gold_closed_reason(et: datetime) -> str | None:
+    """Why spot gold is shut at ET-local ``et`` (``"weekend"`` / ``"holiday"`` /
+    ``"daily break"``), or None when it is open. Pure."""
+    wd, hour = et.weekday(), et.hour        # Mon=0 … Sun=6
+    if (wd == 4 and hour >= SPOT_GOLD_CLOSE_HOUR_ET) or wd == 5 or (
+        wd == 6 and hour < SPOT_GOLD_OPEN_HOUR_ET
+    ):
+        return "weekend"
+    d = et.date()
+    if d in _HOLIDAY_DATES and hour < SPOT_GOLD_OPEN_HOUR_ET:
+        return "holiday"
+    if (d + timedelta(days=1)) in _HOLIDAY_DATES and hour >= SPOT_GOLD_CLOSE_HOUR_ET:
+        return "holiday"
+    if SPOT_GOLD_CLOSE_HOUR_ET <= hour < SPOT_GOLD_OPEN_HOUR_ET:
+        return "daily break"
+    return None
+
+
+def spot_gold_status(now: datetime) -> dict:
+    """Spot-gold session state for ``now`` (naive = Dhaka-local, aware → converted).
+
+    Returns ``{"open": bool, "reason": str | None, "reopens_at": datetime | None}``
+    with ``reopens_at`` Dhaka-aware (first open instant, 5-min granularity). PAXG
+    keeps trading through every one of these closures, so a closed status means the
+    XAU price is drifting on a thin crypto book with no spot anchor. Pure.
+    """
+    dhaka_now = _ensure_aware_dhaka(now)
+    et_tz = pytz.timezone(SPOT_GOLD_TZ)
+    reason = _spot_gold_closed_reason(dhaka_now.astimezone(et_tz))
+    if reason is None:
+        return {"open": True, "reason": None, "reopens_at": None}
+    probe = dhaka_now.replace(second=0, microsecond=0)
+    probe -= timedelta(minutes=probe.minute % 5)
+    limit = dhaka_now + _GOLD_SEARCH_LIMIT
+    while probe < limit:
+        probe += _GOLD_STEP
+        if _spot_gold_closed_reason(probe.astimezone(et_tz)) is None:
+            return {"open": False, "reason": reason, "reopens_at": probe}
+    return {"open": False, "reason": reason, "reopens_at": None}
+

@@ -45,6 +45,8 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
     if btc_price <= 0 or xau_price <= 0:
         return None
     liquidity = state.get("xau_liquidity") or {}
+    market = state.get("xau_market") or {}
+    raw = state.get("xau_bias_raw") or {}
     return {
         "ts": now.isoformat(),
         "stance": state.get("stance"),
@@ -64,6 +66,11 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "price": xau_price,
             "stale": bool(xau.get("is_stale")),
             "liquidity": liquidity.get("status"),
+            # accuracy #7: spot-gold session + the pre-suppression read, so the
+            # suppressed closed-market signal can still be graded separately.
+            "market_open": market.get("open", True),
+            "bias_raw": raw.get("bias"),
+            "strength_raw": raw.get("strength"),
         },
     }
 
@@ -174,7 +181,14 @@ def grade_records(
                     # naive always-long baseline on the same record
                     "baseline": classify(ret, flat_pct[asset]),
                 }
-                sign = _SIGN.get(a0.get("bias"))
+                # Closed spot-gold market (accuracy #7): the PUBLISHED call was NEUTRAL;
+                # grade the raw read instead but keep it out of the published buckets.
+                closed = a0.get("market_open") is False
+                row["published"] = not closed
+                if closed:
+                    row["bias"] = a0.get("bias_raw")
+                    row["strength"] = a0.get("strength_raw")
+                sign = _SIGN.get(row["bias"])
                 if sign is not None:
                     row["edge"] = sign * ret
                     row["result"] = classify(row["edge"], flat_pct[asset])
@@ -222,9 +236,11 @@ def summarize(rows: list[dict], bands: tuple, min_samples: int) -> dict:
         horizons = sorted({r["horizon"] for r in asset_rows}, key=lambda h: (isinstance(h, str), h))
         out[asset] = {}
         for horizon in horizons:
-            hr = [r for r in asset_rows if r["horizon"] == horizon]
+            all_hr = [r for r in asset_rows if r["horizon"] == horizon]
+            hr = [r for r in all_hr if r.get("published", True)]
             directional = [r for r in hr if "result" in r]
             neutral = [r for r in hr if "result" not in r]
+            closed_raw = [r for r in all_hr if not r.get("published", True) and "result" in r]
             base_hits = sum(r["baseline"] == "hit" for r in hr)
             base_misses = sum(r["baseline"] == "miss" for r in hr)
 
@@ -247,6 +263,9 @@ def summarize(rows: list[dict], bands: tuple, min_samples: int) -> dict:
                 "by_stance": group(lambda r: r["stance"]),
                 "weekend": _stats([r for r in directional if r["weekend"]], min_samples),
                 "weekday": _stats([r for r in directional if not r["weekend"]], min_samples),
+                # Suppressed raw reads while spot gold was shut (XAU only) — evidence
+                # for whether the suppression is right (it should show no edge).
+                "closed_market_raw": _stats(closed_raw, min_samples),
                 "neutral": {
                     "n": len(neutral),
                     "mean_abs_move_pct": (
@@ -288,6 +307,8 @@ def format_report(summary: dict, n_records: int, days: int) -> str:
             for stance, s in block["by_stance"].items():
                 lines.append(_fmt_stats(f"stance {stance}", s))
             lines.append(_fmt_stats("weekend", block["weekend"]))
+            if block["closed_market_raw"]["n"]:
+                lines.append(_fmt_stats("spot closed (raw)", block["closed_market_raw"]))
             lines.append("")
     if n_records == 0:
         lines.append("No predictions logged yet — the service records one every few minutes.")

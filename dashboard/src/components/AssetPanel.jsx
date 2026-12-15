@@ -45,7 +45,15 @@ function BiasBar({ strength, bias }) {
 //     even when the connection is live — so a frozen price is never read as current.
 // `liquidity` (optional, XAU only — invariant #5): {status, spread_bps, in_london}
 // from the PAXG bookTicker. UNKNOWN renders "—", never a fabricated tight spread.
-export default function AssetPanel({ label, snap, accent, bias, biasStrength, biasReason, dimmed, liquidity }) {
+// `market` (optional, XAU only — accuracy #7): {open, reason, reopens_at}. When spot
+// gold is shut, PAXG still trades but has no gold anchor → badge it and grey the bias.
+export default function AssetPanel({ label, snap, accent, bias, biasStrength, biasReason, dimmed, liquidity, market }) {
+  const marketClosed = market && market.open === false;
+  const reopenText = marketClosed && market.reopens_at
+    ? new Date(market.reopens_at).toLocaleString("en-GB", {
+        timeZone: "Asia/Dhaka", weekday: "short", hour: "2-digit", minute: "2-digit",
+      })
+    : null;
   const s = snap || {};
   const assetStale = Boolean(s.is_stale);
   const notCurrent = dimmed || assetStale;
@@ -88,6 +96,21 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
             }}
           >
             {label}
+            {marketClosed && (
+              <span
+                title={`Spot gold ${market.reason || "closed"} — PAXG drifts without a gold anchor`}
+                style={{
+                  fontSize: 8,
+                  color: C.muted,
+                  border: `1px solid ${C.border2}`,
+                  borderRadius: 3,
+                  padding: "0px 4px",
+                  letterSpacing: 1,
+                }}
+              >
+                SPOT CLOSED{reopenText ? ` · OPENS ${reopenText}` : ""}
+              </span>
+            )}
             {assetStale && (
               <span
                 style={{
@@ -123,7 +146,7 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
       </div>
 
       {/* Bias */}
-      <div style={{ marginBottom: 10 }}>
+      <div style={{ marginBottom: 10, opacity: marketClosed ? 0.45 : 1 }}>
         <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}>
           <span style={{ fontSize: 9, color: C.muted, fontFamily: "monospace", letterSpacing: 1.5 }}>BIAS</span>
           <span style={{ fontSize: 9, fontWeight: 700, color: biasColor, fontFamily: "monospace", letterSpacing: 2 }}>

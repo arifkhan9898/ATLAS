@@ -55,7 +55,7 @@ from config.settings import (
     STANDDOWN_MINUTES,
     XAU_SYMBOL,
 )
-from src.engine.session import get_session_state
+from src.engine.session import get_session_state, spot_gold_status
 
 logger = logging.getLogger(__name__)
 
@@ -499,6 +499,32 @@ def build_active_alerts(state_parts: dict) -> list[dict]:
 # ═════════════════════════════════════════════════════════════════════════════
 # LAYER B — orchestration
 # ═════════════════════════════════════════════════════════════════════════════
+def suppress_bias_for_closed_market(bias: dict, gold_market: dict) -> dict:
+    """Spot gold is shut → publish XAU as NEUTRAL / 0 with an honest reason. Pure."""
+    reopen = gold_market.get("reopens_at")
+    when = f"; reopens {reopen:%a %H:%M} Dhaka" if reopen else ""
+    return {
+        "bias": "NEUTRAL",
+        "strength": 0,
+        "reason": (
+            f"Spot gold closed ({gold_market.get('reason')}) — PAXG drift has no gold "
+            f"anchor, bias suppressed (raw read: {bias['bias']} {bias['strength']}){when}"
+        ),
+    }
+
+
+def gold_closed_alert(gold_market: dict, now: datetime) -> dict:
+    """INFO alert naming the closure and when spot gold reopens. Pure."""
+    reopen = gold_market.get("reopens_at")
+    when = f" until {reopen:%a %H:%M} Dhaka" if reopen else ""
+    return {
+        "type": "INFO",
+        "time": f"{now:%H:%M}",
+        "msg": (f"Spot gold closed ({gold_market.get('reason')}){when} — XAU signals "
+                "suppressed; PAXG moves now are thin-book drift, not gold"),
+    }
+
+
 def build_atlas_state(
     now: datetime,
     btc_snapshot: dict,
@@ -540,6 +566,15 @@ def build_atlas_state(
     btc_bias = compute_asset_bias(btc_snapshot, symbol=BTC_SYMBOL)
     xau_bias = compute_asset_bias(xau_snapshot, symbol=XAU_SYMBOL)
 
+    # 3b — accuracy #7: PAXG trades 24/7 but spot gold does not. While spot is shut
+    #      (weekend / holiday / daily break) a PAXG move is thin-book drift with no
+    #      gold anchor → the published XAU bias is suppressed to NEUTRAL (so it can
+    #      never drive a stance). The raw read is kept for outcome tracking.
+    gold_market = spot_gold_status(dhaka_now)
+    xau_bias_raw = {"bias": xau_bias["bias"], "strength": xau_bias["strength"]}
+    if not gold_market["open"]:
+        xau_bias = suppress_bias_for_closed_market(xau_bias, gold_market)
+
     # 4 — news risk level (Tier 1 only this session — see compute_news_risk_level).
     event_tier = event["tier"] if event else None
     news_level = compute_news_risk_level(minutes, event_tier)
@@ -570,6 +605,9 @@ def build_atlas_state(
         "xau_bias": xau_bias,
         "stance": stance["stance"],
     })
+
+    if not gold_market["open"]:
+        alerts.append(gold_closed_alert(gold_market, dhaka_now))
 
     standdown_active = stance["stance"] == "STANDDOWN"
 
@@ -603,6 +641,14 @@ def build_atlas_state(
         "xau_bias": xau_bias["bias"],
         "xau_bias_strength": xau_bias["strength"],
         "xau_bias_reason": xau_bias["reason"],
+        # EXTENSIONS (accuracy #7): spot-gold session + the pre-suppression XAU read.
+        "xau_market": {
+            "open": gold_market["open"],
+            "reason": gold_market["reason"],
+            "reopens_at": (gold_market["reopens_at"].isoformat()
+                           if gold_market["reopens_at"] else None),
+        },
+        "xau_bias_raw": xau_bias_raw,
 
         # ── Live prices (dashboard reads these raw snapshots directly) ──
         "btc": btc_snapshot,
