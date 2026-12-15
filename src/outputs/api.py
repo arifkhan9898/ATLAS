@@ -45,6 +45,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config.settings import (
+    ATR_SPIKE_PERCENTILE,
     BIAS_STRONG,
     BREAKING_STANDDOWN_MINUTES,
     BTC_SYMBOL,
@@ -80,7 +81,7 @@ from src.collectors.news import (
     poll_once,
 )
 from src.collectors.prices import PriceCollector
-from src.engine.brain import build_atlas_state
+from src.engine.brain import _desk_volatility, build_atlas_state
 from src.engine.session import get_day_schedule
 from src.engine.surprise import compute_event_surprise
 from src.outputs.discord import check_discord_config_loud
@@ -577,6 +578,52 @@ def add_depeg_alert(alerts: list[dict], peg: dict | None, now: datetime) -> list
     return [*alerts, {"type": "WARNING", "time": f"{now:%H:%M}", "msg": msg}]
 
 
+def build_aggressive_checklist(state: dict) -> dict:
+    """The conditions AGGRESSIVE needs, each ticked or not (accuracy #11). Pure.
+
+    Turns "why am I CAUTIOUS?" into a visible list: the trader sees exactly which
+    condition is missing. Advisory only — it never changes the stance. When every item
+    is met but the stance is still not AGGRESSIVE, ``held_by`` carries the binding
+    stance reason (one of the post-brain guards, e.g. spread or XAU-only).
+    """
+    btc = state.get("btc") or {}
+    xau = state.get("xau") or {}
+    vol = _desk_volatility(btc.get("atr_pct"), xau.get("atr_pct"))
+    strong = [
+        (name, state.get(f"{key}_bias"), state.get(f"{key}_bias_strength") or 0)
+        for name, key in (("BTC", "btc"), ("XAU", "xau"))
+    ]
+    best = max(strong, key=lambda t: t[2] if t[1] in ("BULLISH", "BEARISH") else -1)
+    has_strong = best[1] in ("BULLISH", "BEARISH") and best[2] > BIAS_STRONG
+    stale = [n for n, snap in (("BTC", btc), ("XAU", xau)) if snap.get("is_stale")]
+    danger = [a for a in state.get("active_alerts") or [] if a.get("type") == "DANGER"]
+    minutes = state.get("next_event_minutes")
+    items = [
+        {"key": "session", "label": "Session GREEN", "ok": state.get("session_quality") == "GREEN",
+         "detail": f"{state.get('session_name') or '—'} · {state.get('session_quality') or '—'}"},
+        {"key": "news", "label": "No Tier-1 within 4h", "ok": state.get("news_risk_level") == "LOW",
+         "detail": (f"{state.get('next_event_name')} in {minutes}m" if minutes is not None
+                    else "none scheduled") + f" · risk {state.get('news_risk_level') or '—'}"},
+        {"key": "volatility", "label": "Volatility normal",
+         "ok": vol is None or vol <= ATR_SPIKE_PERCENTILE,
+         "detail": "ATR n/a" if vol is None else f"ATR {vol:g}th pct (limit {ATR_SPIKE_PERCENTILE})"},
+        {"key": "bias", "label": f"Strong bias (> {BIAS_STRONG})", "ok": has_strong,
+         "detail": f"best {best[0]} {best[1] or '—'} {best[2]}"},
+        {"key": "data", "label": "Live data", "ok": not stale,
+         "detail": "all fresh" if not stale else f"{', '.join(stale)} stale"},
+        {"key": "alerts", "label": "No DANGER alert", "ok": not danger,
+         "detail": "clear" if not danger else danger[0].get("msg", "")[:80]},
+        {"key": "standdown", "label": "No stand-down flag", "ok": not state.get("standdown_active"),
+         "detail": state.get("standdown_reason") or "clear"},
+    ]
+    met = sum(1 for i in items if i["ok"])
+    all_met = met == len(items)
+    held_by = (state.get("stance_reason")
+               if all_met and state.get("stance") != "AGGRESSIVE" else None)
+    return {"items": items, "met": met, "total": len(items), "all_met": all_met,
+            "held_by": held_by}
+
+
 def clamp_stance_for_medium_news(state: dict) -> dict:
     """Cap AGGRESSIVE when the news-risk gauge already reads MEDIUM (audit L3).
 
@@ -917,6 +964,10 @@ def _build_current_state(app: FastAPI) -> dict:
     # ── AD6-4: operator kill-switch — the sentinel file forces STANDDOWN (read live,
     #        toggles with no restart). Applied LAST so it can override any verdict. ──
     state = clamp_stance_for_override(state, _force_standdown_active())
+
+    # ── Accuracy #11: which AGGRESSIVE conditions are met (advisory, after every clamp
+    #    so it explains the FINAL stance). ──
+    state["aggressive_checklist"] = build_aggressive_checklist(state)
 
     # ── A1 / AD6-2 / D4.1: per-source health onto the state so the COCKPIT (which reads
     #        only the WS AtlasState, never /api/health) can show a fallback calendar /

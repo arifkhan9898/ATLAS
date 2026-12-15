@@ -10,6 +10,7 @@ import SessionTimeline from "./components/SessionTimeline.jsx";
 import EventTimeline from "./components/EventTimeline.jsx";
 import AlertFeed from "./components/AlertFeed.jsx";
 import SourceHealth from "./components/SourceHealth.jsx";
+import AggressiveChecklist from "./components/AggressiveChecklist.jsx";
 
 // Live Dhaka clock (display tz is always Asia/Dhaka — CLAUDE.md §2).
 function useDhakaTime() {
@@ -151,6 +152,9 @@ export default function App() {
             nextEventMinutes={state.next_event_minutes}
             dimmed={dimmed}
           />
+
+          {/* Which AGGRESSIVE conditions are met (accuracy #11) — advisory only. */}
+          <AggressiveChecklist checklist={state.aggressive_checklist} stance={state.stance} dimmed={dimmed} />
 
           {/* Per-source health — calendar / news feeds / Telegram deliverability
               (audit A1/AD6-2/D4.1): make a fallback calendar, feeds-down, or an
