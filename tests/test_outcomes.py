@@ -37,7 +37,8 @@ def test_build_prediction_record_shape_and_cold_start():
              "xau_liquidity": {"status": "THIN"}}
     r = oc.build_prediction_record(state, T0)
     assert r["btc"] == {"bias": "BULLISH", "strength": 64, "price": 100000.0, "stale": False,
-                        "htf": None, "flow_div": None, "crowding": None}
+                        "htf": None, "flow_div": None, "crowding": None,
+                        "components": None}
     assert r["xau"]["stale"] is True and r["xau"]["liquidity"] == "THIN"
     assert r["weekend"] is False
     state["btc"]["price"] = 0

@@ -446,7 +446,7 @@ _REQUIRED_KEYS = {
     "stance", "stance_reason",
     "active_alerts", "last_updated",
     # additive extensions (accuracy #7): spot-gold session + pre-suppression XAU read
-    "xau_market", "xau_bias_raw",
+    "xau_market", "xau_bias_raw", "btc_bias_components", "xau_bias_components",
 }
 
 

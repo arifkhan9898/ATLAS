@@ -69,6 +69,7 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "htf": _htf(btc),
             "flow_div": _div(btc),
             "crowding": (btc.get("derivatives") or {}).get("crowding"),   # accuracy #4
+            "components": state.get("btc_bias_components"),             # accuracy #2
         },
         "xau": {
             "bias": state.get("xau_bias"),
@@ -80,6 +81,7 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "liquidity": liquidity.get("status"),
             "dxy": (xau.get("dxy_trend") or {}).get("label"),            # accuracy #6
             "peg": (xau.get("peg") or {}).get("status"),                 # accuracy #8
+            "components": state.get("xau_bias_components"),             # accuracy #2
             # accuracy #7: spot-gold session + the pre-suppression read, so the
             # suppressed closed-market signal can still be graded separately.
             "market_open": market.get("open", True),
@@ -210,6 +212,8 @@ def grade_records(
                     "weekend": bool(rec.get("weekend")),
                     "liquidity": a0.get("liquidity"),
                     "ret": ret,
+                    "ts": rec.get("ts"),
+                    "components": a0.get("components"),
                     # naive always-long baseline on the same record
                     "baseline": classify(ret, flat_pct[asset]),
                 }

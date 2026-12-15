@@ -215,6 +215,7 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
         + BIAS_WEIGHT_CVD * flow_sig
     )
     strength = round(abs(score) * 100)
+    base_strength = strength          # accuracy #2: for the calibration multiplier
 
     if strength < BIAS_NEUTRAL_BAND:
         bias = _NEUTRAL
@@ -296,7 +297,17 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
         is_stale=is_stale,
         extras=extras,
     )
-    return {"bias": bias, "strength": strength, "reason": reason}
+    # Accuracy #2 — the raw inputs, so the walk-forward calibrator can re-score past
+    # calls under other weights / bands. ``multiplier`` = the product of the context
+    # modifiers applied above (HTF, divergence, crowding, DXY, peg); 1.0 = none.
+    components = {
+        "vwap": round(vwap_sig, 4),
+        "momentum": round(mom_sig, 4),
+        "trend": round(trend_sig, 4),
+        "flow": round(float(flow_sig), 4),
+        "multiplier": round(strength / base_strength, 4) if base_strength else 1.0,
+    }
+    return {"bias": bias, "strength": strength, "reason": reason, "components": components}
 
 
 def _bias_reason(
@@ -657,6 +668,7 @@ def build_atlas_state(
     #      never drive a stance). The raw read is kept for outcome tracking.
     gold_market = spot_gold_status(dhaka_now)
     xau_bias_raw = {"bias": xau_bias["bias"], "strength": xau_bias["strength"]}
+    xau_components = xau_bias.get("components")   # raw read's inputs (accuracy #2)
     if not gold_market["open"]:
         xau_bias = suppress_bias_for_closed_market(xau_bias, gold_market)
 
@@ -734,6 +746,9 @@ def build_atlas_state(
                            if gold_market["reopens_at"] else None),
         },
         "xau_bias_raw": xau_bias_raw,
+        # EXTENSIONS (accuracy #2): per-asset signal inputs for the calibrator.
+        "btc_bias_components": btc_bias.get("components"),
+        "xau_bias_components": xau_components,
 
         # ── Live prices (dashboard reads these raw snapshots directly) ──
         "btc": btc_snapshot,

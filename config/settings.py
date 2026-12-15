@@ -190,6 +190,16 @@ BLS_POLL_SECONDS = 120          # cadence inside the window
 BLS_RELEASE_WINDOW_MINUTES = 20  # poll from release time to +20 min, then give up
 BLS_FETCH_TIMEOUT = 10.0
 
+# Accuracy #2 — walk-forward calibration of the bias weights / neutral band. The tool
+# only SUGGESTS (it never edits this file) and refuses outright on thin data.
+CALIBRATE_MIN_ROWS = 500          # graded calls with signal components, per asset/horizon
+CALIBRATE_FOLDS = 5               # chronological folds (train on the past, test on the next)
+CALIBRATE_MIN_TEST_CALLS = 30     # a fold whose test window yields fewer calls is skipped
+CALIBRATE_MIN_TRAIN_CALLS = 50    # candidate params must make at least this many train calls
+CALIBRATE_WEIGHT_STEP = 0.1       # weight grid resolution on the 4-signal simplex
+CALIBRATE_BANDS = (15, 20, 25, 30, 35)
+CALIBRATE_REPORT_DAYS = 60
+
 # ── Price collector (CLAUDE.md §6, Session 2 — prices.py) ────────────────────
 # Binance market-data plumbing. PAXGUSDT is the XAUUSD proxy (§2). All values are
 # named here so prices.py carries no magic numbers (§11).
