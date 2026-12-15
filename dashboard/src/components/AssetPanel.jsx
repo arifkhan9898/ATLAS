@@ -162,9 +162,10 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
       </div>
 
       {/* Structure (accuracy #3): 1h/4h trend + key levels. Absent → nothing drawn. */}
-      {(s.htf || s.levels) && (() => {
+      {(s.htf || s.levels || s.flow) && (() => {
         const htf = s.htf || {};
         const lv = s.levels || {};
+        const fl = s.flow || null;
         const arrow = (t) =>
           typeof t !== "number" ? "·" : t > 0.25 ? "▲" : t < -0.25 ? "▼" : "→";
         const tcol = (t) =>
@@ -186,6 +187,20 @@ export default function AssetPanel({ label, snap, accent, bias, biasStrength, bi
               ASIA {num(lv.asia_low)}–{num(lv.asia_high)}
               {lv.asia_forming ? " (forming)" : ""} · OPEN {num(lv.session_open)}
             </div>
+            {fl && (
+              <div
+                title="1h order-flow imbalance (net aggressive volume / total) and its percentile in this asset's own history"
+                style={{ fontSize: 9, fontFamily: "monospace", marginTop: 2,
+                         color: fl.imbalance >= 0 ? C.green : C.red }}
+              >
+                FLOW {fl.imbalance >= 0 ? "+" : ""}{(fl.imbalance * 100).toFixed(0)}% · p{fl.percentile}
+                {fl.divergence && (
+                  <span style={{ color: C.amber, fontWeight: 700 }}>
+                    {" "}· {fl.divergence === "BEARISH" ? "BEAR" : "BULL"} DIV
+                  </span>
+                )}
+              </div>
+            )}
             {Array.isArray(lv.context) && lv.context.length > 0 && (
               <div style={{ fontSize: 9, color: C.text, fontFamily: "monospace", marginTop: 2 }}>
                 {lv.context.join(" · ")}

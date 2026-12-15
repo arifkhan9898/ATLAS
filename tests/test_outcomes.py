@@ -37,7 +37,7 @@ def test_build_prediction_record_shape_and_cold_start():
              "xau_liquidity": {"status": "THIN"}}
     r = oc.build_prediction_record(state, T0)
     assert r["btc"] == {"bias": "BULLISH", "strength": 64, "price": 100000.0, "stale": False,
-                        "htf": None}
+                        "htf": None, "flow_div": None}
     assert r["xau"]["stale"] is True and r["xau"]["liquidity"] == "THIN"
     assert r["weekend"] is False
     state["btc"]["price"] = 0
@@ -209,3 +209,15 @@ def test_by_htf_bucket():
     summ = oc.summarize(rows, ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
     assert summ["btc"]["60"]["by_htf"]["against"]["hits"] == 1
     assert "HTF against" in oc.format_report(summ, 2, 14)
+
+
+# ── accuracy #5: CVD divergence bucket ──────────────────────────────────────
+def test_divergence_alignment_and_bucket():
+    assert oc.divergence_alignment(1, "BEARISH") == "against"
+    assert oc.divergence_alignment(-1, "BEARISH") == "with"
+    assert oc.divergence_alignment(1, None) == "none"
+    assert oc.divergence_alignment(None, "BULLISH") is None
+    a, b = rec(0, 100.0), rec(60, 99.0)
+    a["btc"]["flow_div"] = "BEARISH"           # bullish call against a bearish divergence
+    summ = oc.summarize(_grade([a, b]), ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
+    assert summ["btc"]["60"]["by_divergence"]["against"]["misses"] == 1

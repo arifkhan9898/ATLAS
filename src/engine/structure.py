@@ -19,6 +19,10 @@ from datetime import datetime, timedelta, timezone
 import pytz
 
 from config.settings import (
+    FLOW_DIVERGENCE_BARS,
+    FLOW_DIVERGENCE_MIN_FRACTION,
+    FLOW_MIN_BARS,
+    FLOW_WINDOW_BARS,
     ASIA_RANGE_END_HOUR,
     ASIA_RANGE_START_HOUR,
     DHAKA_TZ,
@@ -178,3 +182,89 @@ def build_structure(bars_1h: list[dict], bars_5m: list[dict], price: float,
     if trend:
         trend = {k: v for k, v in trend.items() if k != "atr_1h"}
     return {"htf": trend, "levels": {**levels, "context": context}}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Order flow (accuracy #5) — magnitude + price/CVD divergence from 5m candles
+# ═════════════════════════════════════════════════════════════════════════════
+def _delta(bar: dict) -> float:
+    """Per-candle signed volume: 2·taker_buy − volume (buyer-taker = +, CLAUDE.md §2)."""
+    return 2.0 * float(bar.get("taker_buy_base") or 0.0) - float(bar.get("volume") or 0.0)
+
+
+def imbalance_series(bars: list[dict], window: int) -> list[float]:
+    """Rolling Σdelta / Σvolume over ``window`` bars (one value per window end). Pure."""
+    out: list[float] = []
+    d_sum = v_sum = 0.0
+    for i, b in enumerate(bars):
+        d_sum += _delta(b)
+        v_sum += float(b.get("volume") or 0.0)
+        if i >= window:
+            old = bars[i - window]
+            d_sum -= _delta(old)
+            v_sum -= float(old.get("volume") or 0.0)
+        if i >= window - 1:
+            out.append(d_sum / v_sum if v_sum > 0 else 0.0)
+    return out
+
+
+def percentile_rank(value: float, series: list[float]) -> float:
+    """Share of ``series`` strictly below ``value`` + half the ties, in [0, 1]."""
+    if not series:
+        return 0.0
+    below = sum(1 for x in series if x < value)
+    ties = sum(1 for x in series if x == value)
+    return (below + 0.5 * ties) / len(series)
+
+
+def cvd_divergence(bars: list[dict], n: int, min_fraction: float) -> str | None:
+    """BEARISH when the last ``n`` bars make a higher price high but a lower CVD high
+    than the ``n`` before; BULLISH for a lower price low with a higher CVD low. Pure.
+
+    CVD here is the running Σdelta across the 2n bars. The CVD gap must be at least
+    ``min_fraction`` of the recent window's volume, so chop can't flip the flag.
+    """
+    if len(bars) < 2 * n:
+        return None
+    seg = bars[-2 * n:]
+    cvd, run = [], 0.0
+    for b in seg:
+        run += _delta(b)
+        cvd.append(run)
+    prior, recent = slice(0, n), slice(n, 2 * n)
+    vol = sum(float(b.get("volume") or 0.0) for b in seg[recent])
+    if vol <= 0:
+        return None
+    gap_min = min_fraction * vol
+    p_hi_prior = max(b["high"] for b in seg[prior])
+    p_hi_recent = max(b["high"] for b in seg[recent])
+    p_lo_prior = min(b["low"] for b in seg[prior])
+    p_lo_recent = min(b["low"] for b in seg[recent])
+    c_hi_prior, c_hi_recent = max(cvd[prior]), max(cvd[recent])
+    c_lo_prior, c_lo_recent = min(cvd[prior]), min(cvd[recent])
+    if p_hi_recent > p_hi_prior and c_hi_prior - c_hi_recent >= gap_min:
+        return "BEARISH"
+    if p_lo_recent < p_lo_prior and c_lo_recent - c_lo_prior >= gap_min:
+        return "BULLISH"
+    return None
+
+
+def order_flow(bars: list[dict]) -> dict | None:
+    """The snapshot's ``flow`` block, or None with too little history.
+
+    ``signal`` = sign(imbalance) × percentile of |imbalance| within the asset's own
+    rolling |imbalance| history — a self-calibrating vote in [-1, +1] (a typical
+    flow ≈ ±0.5, an unusually one-sided hour → ±1).
+    """
+    if len(bars) < max(FLOW_MIN_BARS, FLOW_WINDOW_BARS):
+        return None
+    series = imbalance_series(bars, FLOW_WINDOW_BARS)
+    current = series[-1]
+    pct = percentile_rank(abs(current), [abs(x) for x in series])
+    signal = 0.0 if current == 0 else (pct if current > 0 else -pct)
+    return {
+        "imbalance": round(current, 4),
+        "percentile": round(pct * 100),
+        "signal": round(signal, 3),
+        "divergence": cvd_divergence(bars, FLOW_DIVERGENCE_BARS, FLOW_DIVERGENCE_MIN_FRACTION),
+    }

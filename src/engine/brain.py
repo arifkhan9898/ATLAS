@@ -51,6 +51,7 @@ from config.settings import (
     CAUTION_MINUTES,
     CVD_MIN_MAGNITUDE_BY_SYMBOL,
     DHAKA_TZ,
+    FLOW_DIVERGENCE_FACTOR,
     HTF_COUNTER_TREND_FACTOR,
     NEWS_MEDIUM_MINUTES,
     STANDDOWN_MINUTES,
@@ -154,10 +155,13 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
          and clamped to [-1, +1]. Above VWAP = bullish.
       2. 1h momentum   — change_1h normalised by BIAS_MOMENTUM_FULL_PCT, clamped.
       3. 24h trend     — change_24h normalised by BIAS_TREND_FULL_PCT, clamped.
-      4. Order flow    — SIGN of cvd only, a lighter {-1, 0, +1} confirmation vote.
-         NOTE: the CVD *scale* differs between BTC and PAXG (PAXG trades far less),
-         so v1 uses sign only. Magnitude normalisation (per-asset CVD scaling) is a
-         future refinement once we track each asset's CVD distribution.
+      4. Order flow    — with the snapshot's ``flow`` block (accuracy #5): sign of the
+         1h taker imbalance × its percentile in the asset's own history, in [-1, +1]
+         (scale-free, so BTC and thin PAXG compare directly). Without it (cold
+         history / synthetic snapshot): the legacy SIGN of cvd, a {-1, 0, +1} vote.
+    Then two context modifiers (never inflating): a lean against a clear 1h/4h trend
+    keeps HTF_COUNTER_TREND_FACTOR of its strength (#3), and one opposed by a price/CVD
+    divergence keeps FLOW_DIVERGENCE_FACTOR (#5).
 
     Because the four weights total 1.0 and each signal is clamped to [-1, +1], the
     weighted sum is already in [-1, +1]. strength = round(|score| * 100).
@@ -194,6 +198,12 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
     # (thin PAXG flow below the floor casts no vote rather than a full ±1 — T2).
     _cvd_floor = CVD_MIN_MAGNITUDE_BY_SYMBOL.get(symbol, 0.0) if symbol else 0.0
     flow_sig = _sign(cvd) if abs(cvd) >= _cvd_floor else 0
+    # Accuracy #5: with the snapshot's flow block, the vote carries MAGNITUDE — sign of
+    # the 1h imbalance × its percentile in the asset's own history (self-calibrating,
+    # so thin PAXG needs no special floor). Absent (cold history) → the sign rule above.
+    flow = snapshot.get("flow") or None
+    if flow and isinstance(flow.get("signal"), (int, float)):
+        flow_sig = _clamp(float(flow["signal"]))
 
     score = (
         BIAS_WEIGHT_VWAP * vwap_sig
@@ -225,6 +235,16 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
             extras.append(f"against the 1h/4h {trend_word}")
         elif bias != _NEUTRAL:
             extras.append(f"with the 1h/4h {trend_word}")
+    # Accuracy #5 — a price/CVD divergence AGAINST the lean (e.g. new highs on fading
+    # buying) keeps FLOW_DIVERGENCE_FACTOR of the strength; agreement is named only.
+    divergence = (flow or {}).get("divergence")
+    if divergence in ("BULLISH", "BEARISH") and bias != _NEUTRAL:
+        opposed = (divergence == "BULLISH") != (score > 0)
+        if opposed:
+            strength = round(strength * FLOW_DIVERGENCE_FACTOR)
+            if strength < BIAS_NEUTRAL_BAND:
+                bias = _NEUTRAL
+        extras.append(f"{divergence.lower()} CVD divergence")
     levels = snapshot.get("levels") or {}
     if levels.get("context"):
         extras.append(levels["context"][0])
@@ -243,7 +263,7 @@ def _bias_reason(
     vwap_sig: float,
     mom_sig: float,
     trend_sig: float,
-    flow_sig: int,
+    flow_sig: float,
     change_1h: float,
     change_24h: float,
     is_neutral: bool,
@@ -272,9 +292,10 @@ def _bias_reason(
         fragments.append(
             (BIAS_WEIGHT_TREND * abs(trend_sig), f"{change_24h:+.1f}% 24h trend")
         )
-    if flow_sig != 0:
+    if abs(flow_sig) >= _SIGNAL_FLAT_EPS:
         fragments.append(
-            (BIAS_WEIGHT_CVD, "positive order flow" if flow_sig > 0 else "negative order flow")
+            (BIAS_WEIGHT_CVD * abs(flow_sig),
+             "positive order flow" if flow_sig > 0 else "negative order flow")
         )
 
     fragments.sort(key=lambda f: f[0], reverse=True)

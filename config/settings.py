@@ -235,6 +235,19 @@ HTF_LEVEL_NEAR_ATR = 0.25         # within this many 1h-ATRs of a level = "testi
 ASIA_RANGE_START_HOUR = 6         # Dhaka — Asia Open
 ASIA_RANGE_END_HOUR = 13          # Dhaka — end of Asia Close (Pre-London starts)
 
+# ── Order-flow magnitude + divergence (accuracy #5) ──────────────────────────
+# From the 5m candles' taker-buy volume (same §2 sign rule as CVD). Imbalance =
+# Σ(2·taker_buy − volume) / Σ volume over FLOW_WINDOW_BARS → scale-free in [-1, +1],
+# so BTC and thin PAXG compare directly. Its |magnitude| is ranked against the asset's
+# own rolling history, so the vote self-calibrates per asset.
+FLOW_WINDOW_BARS = 12             # 1h of 5m bars
+FLOW_MIN_BARS = 48                # need ≥ 4h of bars before the percentile means anything
+FLOW_DIVERGENCE_BARS = 12         # compare the last 1h swing with the 1h before it
+# A divergence counts only when the CVD swing gap is ≥ this fraction of the recent
+# window's volume — filters chop where a 0.1% CVD wiggle would flip the flag.
+FLOW_DIVERGENCE_MIN_FRACTION = 0.05
+FLOW_DIVERGENCE_FACTOR = 0.8      # a lean opposed by a CVD divergence keeps this much
+
 # ── XAU spread / liquidity awareness (invariant #5) ──────────────────────────
 # PAXG's bid/ask comes from Binance's free <sym>@bookTicker stream. Subscribed for
 # gold ONLY — BTC's book ticks hundreds of times a second and its spread is never the

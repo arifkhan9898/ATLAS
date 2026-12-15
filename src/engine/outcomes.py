@@ -48,6 +48,9 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
     def _htf(snap: dict) -> str | None:     # accuracy #3: HTF label at prediction time
         return (snap.get("htf") or {}).get("label")
 
+    def _div(snap: dict) -> str | None:     # accuracy #5: CVD divergence at prediction
+        return (snap.get("flow") or {}).get("divergence")
+
     liquidity = state.get("xau_liquidity") or {}
     market = state.get("xau_market") or {}
     raw = state.get("xau_bias_raw") or {}
@@ -64,6 +67,7 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "price": btc_price,
             "stale": bool(btc.get("is_stale")),
             "htf": _htf(btc),
+            "flow_div": _div(btc),
         },
         "xau": {
             "bias": state.get("xau_bias"),
@@ -71,6 +75,7 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "price": xau_price,
             "stale": bool(xau.get("is_stale")),
             "htf": _htf(xau),
+            "flow_div": _div(xau),
             "liquidity": liquidity.get("status"),
             # accuracy #7: spot-gold session + the pre-suppression read, so the
             # suppressed closed-market signal can still be graded separately.
@@ -146,6 +151,15 @@ def htf_alignment(sign: int | None, htf_label: str | None) -> str | None:
     return "with" if (htf_label == "UP") == (sign > 0) else "against"
 
 
+def divergence_alignment(sign: int | None, divergence: str | None) -> str | None:
+    """with / against / none for a directional call vs the CVD divergence flag."""
+    if sign is None:
+        return None
+    if divergence not in ("BULLISH", "BEARISH"):
+        return "none"
+    return "with" if (divergence == "BULLISH") == (sign > 0) else "against"
+
+
 def classify(edge_pct: float, flat_pct: float) -> str:
     """hit / miss / flat for a directional call's signed edge."""
     if edge_pct > flat_pct:
@@ -205,6 +219,7 @@ def grade_records(
                     row["strength"] = a0.get("strength_raw")
                 sign = _SIGN.get(row["bias"])
                 row["htf_alignment"] = htf_alignment(sign, a0.get("htf"))
+                row["divergence"] = divergence_alignment(sign, a0.get("flow_div"))
                 if sign is not None:
                     row["edge"] = sign * ret
                     row["result"] = classify(row["edge"], flat_pct[asset])
@@ -279,6 +294,8 @@ def summarize(rows: list[dict], bands: tuple, min_samples: int) -> dict:
                 "by_stance": group(lambda r: r["stance"]),
                 # accuracy #3: does trading WITH the 1h/4h trend actually beat against?
                 "by_htf": group(lambda r: r.get("htf_alignment")),
+                # accuracy #5: are calls opposed by a CVD divergence really worse?
+                "by_divergence": group(lambda r: r.get("divergence")),
                 "weekend": _stats([r for r in directional if r["weekend"]], min_samples),
                 "weekday": _stats([r for r in directional if not r["weekend"]], min_samples),
                 # Suppressed raw reads while spot gold was shut (XAU only) — evidence
@@ -326,6 +343,8 @@ def format_report(summary: dict, n_records: int, days: int) -> str:
                 lines.append(_fmt_stats(f"stance {stance}", s))
             for align, s in block.get("by_htf", {}).items():
                 lines.append(_fmt_stats(f"HTF {align}", s))
+            for align, s in block.get("by_divergence", {}).items():
+                lines.append(_fmt_stats(f"CVD div {align}", s))
             lines.append(_fmt_stats("weekend", block["weekend"]))
             if block["closed_market_raw"]["n"]:
                 lines.append(_fmt_stats("spot closed (raw)", block["closed_market_raw"]))

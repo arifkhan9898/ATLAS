@@ -67,7 +67,7 @@ from config.settings import (
 # window boundary at which CVD session-anchors. session.py imports nothing from
 # collectors, so this is a one-directional dependency (no import cycle).
 from src.engine.session import current_window_open
-from src.engine.structure import build_structure
+from src.engine.structure import build_structure, order_flow
 
 logger = logging.getLogger(__name__)
 
@@ -700,6 +700,7 @@ class PriceCollector:
                 "spread_bps": self._spread_bps(state, now),
                 "htf": None,
                 "levels": None,
+                "flow": None,
                 "is_stale": True,
                 "last_update": last_update,
             }
@@ -752,6 +753,7 @@ class PriceCollector:
             "spread_bps": self._spread_bps(state, now),  # EXTENSION: None = unknown/untracked
             "htf": structure["htf"],        # EXTENSION (#3): 1h/4h trend or None
             "levels": structure["levels"],  # EXTENSION (#3): PDH/PDL, Asia range, session open
+            "flow": order_flow(klines),     # EXTENSION (#5): flow magnitude + CVD divergence
             "is_stale": is_stale,        # EXTENSION (§5-additive)
             "last_update": last_update,  # Dhaka-aware ISO
         }
