@@ -547,6 +547,12 @@ NEWS_KEYWORD_EXCLUSIONS: dict[str, list[str]] = {
 DISCORD_TIMEOUT = 10               # httpx POST timeout for the webhook (seconds)
 DISCORD_COLOR_CRITICAL = 0xEF4444  # embed colour for a 5/5 (critical) alert — red
 DISCORD_COLOR_HIGH = 0xF97316      # embed colour for a 4/5 (high) alert — orange
+# One severity palette for every ATLAS card (src/outputs/message_design.py):
+# critical = STANDDOWN / 5/5 news / SHOCK, high = warnings, info = brief / review,
+# notice = delivery-gap / ops, ok = positive confirmations.
+DISCORD_COLOR_INFO = 0x3B82F6      # blue
+DISCORD_COLOR_NOTICE = 0xEAB308    # amber
+DISCORD_COLOR_OK = 0x22C55E        # green
 
 # ── API + WebSocket server / orchestration (CLAUDE.md §5/§6, Session 7 — api.py) ─
 # The single-process service: FastAPI exposes the shared AtlasState over HTTP and

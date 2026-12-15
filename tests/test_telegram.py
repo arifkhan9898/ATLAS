@@ -144,8 +144,8 @@ def test_event_line_pce_shows_divergence_and_blackout():
     )
     assert "🔴" in line
     assert "US Core PCE" in line
-    assert "↓" in line and "↑" in line       # BTC down / XAU up arrows
-    assert "(divergence)" in line
+    assert "BTC 📉 bearish" in line and "XAU 📈 bullish" in line
+    assert "divergence" in line
     assert "Blackout 18:00–19:00" in line
 
 
@@ -154,7 +154,7 @@ def test_event_line_tier3_has_no_divergence_no_blackout():
         event(name="US Consumer Confidence", tier=3, btc="bearish", xau="bullish")
     )
     assert "🟡" in line
-    assert "(divergence)" not in line       # not a CPI/PCE-family print
+    assert "divergence" not in line         # not a CPI/PCE-family print
     assert "Blackout" not in line           # only Tier 1 gets a blackout line
 
 
@@ -163,8 +163,8 @@ def test_event_line_nfp_opposing_but_not_inflation_has_no_divergence():
     line = tg.format_event_line(
         event(name="US Non-Farm Payrolls (Jun)", tier=1, btc="bearish", xau="mixed")
     )
-    assert "(divergence)" not in line
-    assert "↔" in line                       # mixed leg renders the ↔ arrow
+    assert "divergence" not in line
+    assert "↔ mixed" in line                 # mixed leg renders the ↔ marker
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -174,12 +174,13 @@ def test_session_plan_greens_first_reds_omitted():
     schedule = get_day_schedule(WEEKDAY_NOON)
     plan = tg.format_session_plan(schedule, [])
     # Greens are led; the dead RED zones are dropped entirely.
-    assert "Best windows:" in plan
-    assert "London Core" in plan
+    assert "🟢 **09:00–11:00**  Asia Momentum" in plan
+    # Back-to-back greens merge into one block.
+    assert "London Open → London/NY Overlap" in plan
     assert "Dead Zone" not in plan
     assert "NY Close" not in plan
-    # The green line precedes the yellow line.
-    assert plan.index("Best windows:") < plan.index("Also open:")
+    # The green lines precede the reduced-size (yellow) line.
+    assert plan.index("🟢") < plan.index("Reduced size:")
 
 
 def test_session_plan_injects_labeled_blackout_for_tier1():
@@ -187,7 +188,7 @@ def test_session_plan_injects_labeled_blackout_for_tier1():
     plan = tg.format_session_plan(
         schedule, [event(name="US Core PCE", tier=1)]
     )
-    assert "BLACKOUT 18:00–19:00 — US Core PCE" in plan
+    assert "⛔ **18:00–19:00**  BLACKOUT · US Core PCE" in plan
 
 
 def test_session_plan_no_blackout_for_tier2():
@@ -201,10 +202,8 @@ def test_session_plan_no_blackout_for_tier2():
 # ═════════════════════════════════════════════════════════════════════════════
 def test_bias_line_bullish_emoji_and_strength():
     line = tg.format_bias_line("BTC", "BULLISH", 68, "Above VWAP, +1.2% 1h momentum")
-    assert line.startswith("BTC")
-    assert "🟢" in line
-    assert "Bullish" in line
-    assert "(68)" in line                    # conviction shown for directional bias
+    assert line.startswith("🟢 **BTC**")
+    assert "Bullish 68" in line              # conviction shown for directional bias
     assert "above VWAP" in line              # first clause only, lower-cased lead
 
 
@@ -216,9 +215,9 @@ def test_bias_line_bearish_emoji():
 
 def test_bias_line_neutral_emoji_no_strength():
     line = tg.format_bias_line("XAU", "NEUTRAL", 12, "flat across signals — no clear lean")
-    assert "➡️" in line
+    assert "⚪" in line
     assert "Neutral" in line
-    assert "(12)" not in line                # NEUTRAL has no conviction number
+    assert "12" not in line                  # NEUTRAL has no conviction number
 
 
 def test_bias_line_stale_appends_note():
@@ -234,13 +233,14 @@ def test_morning_brief_full_render_has_all_sections():
     events = [event(name="US Core PCE Price Index (Jun)", tier=1)]
     brief = tg.format_morning_brief(atlas_state(), schedule, events)
 
-    assert "ATLAS MORNING BRIEF" in brief
+    assert "ATLAS · MORNING BRIEF" in brief
     assert "CAUTIOUS DAY" in brief                 # posture header (1 Tier 1)
     assert "TODAY'S EVENTS" in brief
     assert "US Core PCE" in brief
     assert "SESSION PLAN" in brief
     assert "OPENING BIAS (06:00 — will evolve)" in brief   # the honesty caveat
-    assert "BOTTOM LINE" in brief
+    assert "<blockquote>▶" in brief                 # action block
+    assert "advisory only" in brief                # standard footer
     assert "Check the dashboard before every entry." in brief
 
 
@@ -271,10 +271,13 @@ def test_html_escape_ampersand_first_no_double_escape():
 
 
 def test_event_line_escapes_dynamic_name():
-    line = tg.format_event_line(event(name="Risk & <War>", tier=1))
-    assert "&amp;" in line
-    assert "&lt;War&gt;" in line
-    assert "<War>" not in line
+    # Event lines are raw card text; escaping happens once, in the renderer.
+    brief = tg.format_morning_brief(
+        atlas_state(), get_day_schedule(WEEKDAY_NOON), [event(name="Risk & <War>", tier=1)]
+    )
+    assert "&amp;" in brief
+    assert "&lt;War&gt;" in brief
+    assert "<War>" not in brief
 
 
 # ═════════════════════════════════════════════════════════════════════════════

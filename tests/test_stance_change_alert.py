@@ -48,7 +48,7 @@ def test_format_stance_change_names_transition_and_reason():
     assert "AGGRESSIVE → STANDDOWN" in text
     assert "RED" in text                    # the binding reason is carried
     assert "advisory only" in text
-    assert "BTC NEUTRAL" in text and "XAU NEUTRAL" in text
+    assert "BTC" in text and "XAU" in text and "⚪ Neutral" in text
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -72,7 +72,7 @@ def test_send_stance_change_delivers_and_records(monkeypatch):
 
     ok = asyncio.run(tg.send_stance_change_alert("AGGRESSIVE", "STANDDOWN", _state()))
     assert ok is True
-    assert "STANDDOWN" in sent["tg"] and "STANDDOWN" in sent["dc"]
+    assert "STANDDOWN" in sent["tg"] and "STANDDOWN" in str(sent["dc"])
     assert logged["type"] == "STANCE_CHANGE"
     assert logged["from"] == "AGGRESSIVE" and logged["to"] == "STANDDOWN"
 

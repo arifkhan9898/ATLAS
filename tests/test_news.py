@@ -289,9 +289,9 @@ def test_format_breaking_telegram_has_core_fields_and_divergence():
         "seen_at": FIXED_NOW,
     }
     text = news.format_breaking_telegram(item)
-    assert "ATLAS BREAKING ALERT" in text
+    assert "ATLAS · BREAKING" in text
     assert "5/5" in text and "█" in text            # impact bar present
-    assert "divergence" in text                     # BTC/XAU oppose → tagged
+    assert "DIVERGENCE" in text                     # BTC/XAU oppose → tagged
     assert "3rd candle" in text                     # the standing rule
 
 

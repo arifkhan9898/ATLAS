@@ -5,7 +5,8 @@ directional calls actually did (graded from the outcome log), how long each stan
 held, and which alerts went out. A trader who only sees confident calls never learns
 when to discount them — this is the feedback loop, in the same channels as the calls.
 
-LAYER A (pure): ``stance_share``, ``alert_counts``, ``format_evening_review``.
+LAYER A (pure): ``stance_share``, ``alert_counts``, ``build_evening_review_card``
+(→ Telegram HTML via ``format_evening_review``, Discord embed via ``to_discord``).
 LAYER B: ``send_evening_review`` gathers the inputs, sends to Telegram + Discord,
 records the send (never raises); ``schedule_evening_review`` arms the cron job.
 """
@@ -52,15 +53,74 @@ def alert_counts(alerts: list[dict], day: str) -> dict:
     return out
 
 
-def _hit_line(label: str, stats: dict | None) -> str:
+def _hit_text(stats: dict | None) -> str:
+    """``61% (22/36) · edge +0.08%`` — or ``no graded calls``."""
     if not stats or not stats.get("n"):
-        return f"{label}: no graded calls"
+        return "no graded calls"
     hr = stats.get("hit_rate")
-    hr_txt = "—" if hr is None else f"{hr * 100:.0f}%"
+    decided = stats["hits"] + stats["misses"]
+    text = ("—" if hr is None else f"{hr * 100:.0f}%") + f" ({stats['hits']}/{decided})"
     edge = stats.get("mean_edge_pct")
-    edge_txt = "" if edge is None else f", edge {edge:+.2f}%"
-    low = " (small sample)" if stats.get("low_sample") else ""
-    return f"{label}: {stats['hits']}/{stats['hits'] + stats['misses']} right = {hr_txt}{edge_txt}{low}"
+    if edge is not None:
+        text += f" · edge {edge:+.2f}%"
+    if stats.get("low_sample"):
+        text += " · small sample"
+    return text
+
+
+def build_evening_review_card(
+    day: str,
+    today_summary: dict,
+    rolling_summary: dict,
+    share: dict,
+    alerts: dict,
+    n_records: int,
+    rolling_days: int,
+) -> dict:
+    """The evening review as an ATLAS card (rendered for Telegram and Discord)."""
+    from src.outputs.message_design import STANCE_DOT, card
+
+    try:
+        headline = datetime.strptime(day, "%Y-%m-%d").strftime("%A · %d %b %Y")
+    except ValueError:
+        headline = day
+    sections = []
+    if n_records == 0:
+        sections.append((None, ["No predictions were logged today (service down or just started)."]))
+    else:
+        sections.append(("⏱ STANCE TIME", ["  ·  ".join(
+            f"{STANCE_DOT[s]} {s.title()} {share.get(s, 0) * 100:.0f}%" for s in _STANCES)]))
+        calls = []
+        for asset in ("btc", "xau"):
+            by_h = today_summary.get(asset) or {}
+            calls.append(f"**{_NAMES[asset]}**  +1h {_hit_text((by_h.get('60') or {}).get('all'))}")
+            calls.append(f"      to session end {_hit_text((by_h.get('session') or {}).get('all'))}")
+        sections.append(("🎯 TODAY'S CALLS — bias direction vs the move", calls))
+    rolling = []
+    for asset in ("btc", "xau"):
+        block = (rolling_summary.get(asset) or {}).get("60") or {}
+        stats = block.get("all")
+        line = f"**{_NAMES[asset]}**  {_hit_text(stats)}"
+        base = block.get("baseline_long_hit_rate")
+        hr = (stats or {}).get("hit_rate")
+        if base is not None:
+            line += f" · vs always-long {base * 100:.0f}%"
+            if hr is not None:
+                line += "  ✅ beating it" if hr > base else "  ⚠️ not beating it"
+        rolling.append(line)
+    sections.append((f"📈 LAST {rolling_days} DAYS · +1h", rolling))
+    sent = {k: v for k, v in alerts.items() if not k.startswith("_")}
+    alert_lines = ([" · ".join(f"{k.replace('_', ' ').title()} {v}" for k, v in sorted(sent.items()))]
+                   if sent else ["None"])
+    if alerts.get("_undelivered"):
+        alert_lines.append(f"⚠️ {alerts['_undelivered']} alert(s) failed to deliver on every channel")
+    sections.append(("🔔 ALERTS SENT", alert_lines))
+    return card(
+        "🌙", "EVENING REVIEW", "info", headline,
+        sections=sections,
+        action=["Where the bias isn't beating always-long, trade it at reduced conviction."],
+        time=datetime.now(pytz.timezone(DHAKA_TZ)),
+    )
 
 
 def format_evening_review(
@@ -72,48 +132,18 @@ def format_evening_review(
     n_records: int,
     rolling_days: int,
 ) -> str:
-    """The digest (Telegram HTML; the Discord mirror strips the tags)."""
-    lines = [f"🌙 <b>ATLAS evening review — {day}</b>", ""]
-    if n_records == 0:
-        lines.append("No predictions were logged today (service down or just started).")
-    else:
-        lines.append(
-            "<b>Stance time:</b> "
-            + " · ".join(f"{s.title()} {share.get(s, 0) * 100:.0f}%" for s in _STANCES)
-        )
-        lines.append("")
-        lines.append("<b>Today's calls</b> (bias direction vs the price move)")
-        for asset in ("btc", "xau"):
-            by_h = today_summary.get(asset) or {}
-            lines.append(f"• {_NAMES[asset]} " + _hit_line("+1h", (by_h.get("60") or {}).get("all")))
-            lines.append(f"  {_NAMES[asset]} " + _hit_line("to session end",
-                                                         (by_h.get("session") or {}).get("all")))
-    lines.append("")
-    lines.append(f"<b>Last {rolling_days} days, +1h</b>")
-    for asset in ("btc", "xau"):
-        block = (rolling_summary.get(asset) or {}).get("60") or {}
-        base = block.get("baseline_long_hit_rate")
-        base_txt = "" if base is None else f" · always-long {base * 100:.0f}%"
-        lines.append(f"• {_NAMES[asset]} " + _hit_line("bias", block.get("all")) + base_txt)
-    lines.append("")
-    sent = {k: v for k, v in alerts.items() if not k.startswith("_")}
-    if sent:
-        lines.append("<b>Alerts sent:</b> " + ", ".join(f"{k.lower().replace('_', ' ')} {v}"
-                                                         for k, v in sorted(sent.items())))
-    else:
-        lines.append("<b>Alerts sent:</b> none")
-    if alerts.get("_undelivered"):
-        lines.append(f"⚠ {alerts['_undelivered']} alert(s) failed to deliver on every channel")
-    lines.append("")
-    lines.append("<i>A hit rate near the always-long line means the bias added nothing today.</i>")
-    return "\n".join(lines)
+    """Telegram HTML of the evening review card."""
+    from src.outputs.message_design import to_telegram
+
+    return to_telegram(build_evening_review_card(day, today_summary, rolling_summary, share,
+                                                 alerts, n_records, rolling_days))
 
 
 # ═════════════════════════════════════════════════════════════════════════════
 # LAYER B — gather, send, schedule
 # ═════════════════════════════════════════════════════════════════════════════
-def build_evening_review(now: datetime) -> str:
-    """Gather today's + rolling inputs from the local logs and render the digest."""
+def build_evening_review(now: datetime) -> dict:
+    """Gather today's + rolling inputs from the local logs → the review card."""
     from src.engine.outcomes import grade_records, summarize
     from src.outputs.alert_log import read_alerts
     from src.outputs.outcome_log import FLAT_PCT, HORIZONS, read_predictions
@@ -130,7 +160,7 @@ def build_evening_review(now: datetime) -> str:
 
     today = read_predictions(day_start, local)
     rolling = read_predictions(local - timedelta(days=EVENING_REVIEW_ROLLING_DAYS), local)
-    return format_evening_review(
+    return build_evening_review_card(
         day, graded(today), graded(rolling), stance_share(today),
         alert_counts(read_alerts(), day), len(today), EVENING_REVIEW_ROLLING_DAYS,
     )
@@ -140,12 +170,13 @@ async def send_evening_review() -> bool:
     """Build + send the review to Telegram and Discord; record it. Never raises."""
     from src.outputs.alert_log import record_alert
     from src.outputs.discord import send_discord_message
-    from src.outputs.telegram import _html_to_plain, send_telegram_message
+    from src.outputs.message_design import to_discord, to_telegram
+    from src.outputs.telegram import send_telegram_message
 
     try:
-        text = build_evening_review(datetime.now(pytz.timezone(DHAKA_TZ)))
-        tg_ok = await send_telegram_message(text, label="evening review")
-        dc_ok = await send_discord_message(_html_to_plain(text))
+        review = build_evening_review(datetime.now(pytz.timezone(DHAKA_TZ)))
+        tg_ok = await send_telegram_message(to_telegram(review), label="evening review")
+        dc_ok = await send_discord_message(to_discord(review))
         record_alert({"type": "EVENING_REVIEW", "delivered": tg_ok or dc_ok,
                       "channels": {"telegram": tg_ok, "discord": dc_ok}})
         return tg_ok or dc_ok

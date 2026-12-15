@@ -21,14 +21,12 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
 
 from config.settings import (
-    DISCORD_COLOR_CRITICAL,
-    DISCORD_COLOR_HIGH,
     DISCORD_TIMEOUT,
     get_secret,
 )
+from src.outputs.message_design import build_breaking_card, to_discord
 
 logger = logging.getLogger(__name__)
 
@@ -91,63 +89,17 @@ def check_discord_config_loud() -> bool:
     )
     return False
 
-# Direction → "arrow word" (CLAUDE.md §9 Type C: bullish 📈, bearish 📉, mixed ➡️).
-_DIR_ARROW_WORD: dict[str, str] = {
-    "bullish": "📈 Bullish",
-    "bearish": "📉 Bearish",
-    "mixed": "➡️ Mixed",
-}
-
-# Discord hard limits we clamp to so a long headline never gets the POST rejected.
-_EMBED_TITLE_MAX = 256
+# Discord hard limit for plain content (embeds are clamped in message_design).
 _CONTENT_MAX = 2000
 
 
-def _arrow_word(direction: dict, key: str) -> str:
-    """Arrow-word for one leg of an inferred-direction dict (defaults to mixed)."""
-    return _DIR_ARROW_WORD.get(direction.get(key), _DIR_ARROW_WORD["mixed"])
-
-
-def _is_divergence(direction: dict) -> bool:
-    """True when BTC and XAU legs OPPOSE — the exploitable §8 divergence."""
-    return {direction.get("btc"), direction.get("xau")} == {"bullish", "bearish"}
-
-
-def _event_hhmm(item: dict) -> str:
-    """Dhaka HH:MM for the embed timestamp (published time, falling back to seen)."""
-    when = item.get("published_dhaka") or item.get("seen_at")
-    return when.strftime("%H:%M") if isinstance(when, datetime) else "--:--"
-
-
 def build_breaking_embed(item: dict) -> dict:
-    """Render the §9 Type C breaking alert as a Discord embed dict.
+    """§9 Type C breaking alert as ONE Discord embed (from the shared card).
 
-    Colour is keyed to severity: 5/5 → critical red, otherwise high orange. The
-    theme carries a "· divergence" tag whenever BTC/XAU oppose, so the most
-    exploitable pattern (hot CPI → BTC down / gold up) is impossible to miss. Pure /
-    side-effect-free so it can be eyeballed in the demo or asserted in a test without
-    a webhook.
+    Red for 5/5, orange otherwise; BTC/XAU/DXY inline fields; Action field; the
+    source link as the embed URL; Dhaka timestamp. Pure.
     """
-    score = int(item.get("score", 0))
-    direction = item.get("direction", {})
-    theme = direction.get("theme", "general")
-    if _is_divergence(direction):
-        theme = f"{theme} · divergence"
-
-    color = DISCORD_COLOR_CRITICAL if score >= 5 else DISCORD_COLOR_HIGH
-    return {
-        "title": str(item.get("headline", ""))[:_EMBED_TITLE_MAX],
-        "color": color,
-        "fields": [
-            {"name": "Impact", "value": f"{score}/5 · {theme}", "inline": True},
-            {"name": "Source", "value": f"{item.get('source', '?')} · {_event_hhmm(item)} Dhaka", "inline": True},
-            {"name": "BTC", "value": _arrow_word(direction, "btc"), "inline": True},
-            {"name": "XAU", "value": _arrow_word(direction, "xau"), "inline": True},
-            {"name": "DXY", "value": _arrow_word(direction, "dxy"), "inline": True},
-            {"name": "Action", "value": "Wait for 3rd candle — don't chase the spike", "inline": False},
-        ],
-        "footer": {"text": "ATLAS · advisory only"},
-    }
+    return to_discord(build_breaking_card(item))["embeds"][0]
 
 
 async def send_discord_alert(item: dict) -> bool:
@@ -180,12 +132,13 @@ async def send_discord_alert(item: dict) -> bool:
         return False
 
 
-async def send_discord_message(content: str) -> bool:
-    """Plain-content fallback sender (same failure isolation as send_discord_alert).
+async def send_discord_message(content) -> bool:
+    """Generic Discord sender (same failure isolation as send_discord_alert).
 
-    Lets later sessions mirror the Morning Brief / Pre-Event alerts (Types A/B) to
-    Discord per §9 without new plumbing. Content is clamped to Discord's 2000-char
-    limit. Missing URL / any error → log + False, never raises.
+    ``content`` is either a ready webhook payload dict (``{"embeds": [...]}``, as
+    ``message_design.to_discord`` builds for every ATLAS card) or a plain string
+    (clamped to Discord's 2000-char limit). Missing URL / any error → log + False,
+    never raises.
     """
     webhook_url = get_secret("DISCORD_WEBHOOK_URL")
     if not webhook_url:
@@ -196,7 +149,9 @@ async def send_discord_message(content: str) -> bool:
         import httpx
 
         async with httpx.AsyncClient(timeout=DISCORD_TIMEOUT) as client:
-            resp = await client.post(webhook_url, json={"content": str(content)[:_CONTENT_MAX]})
+            payload = (content if isinstance(content, dict)
+                       else {"content": str(content)[:_CONTENT_MAX]})
+            resp = await client.post(webhook_url, json=payload)
         if 200 <= resp.status_code < 300:
             return True
         logger.warning(

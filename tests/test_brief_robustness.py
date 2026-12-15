@@ -129,7 +129,7 @@ def test_single_channel_failure_retries_and_notifies(monkeypatch):
     assert delivered is True
     assert calls["tg"] == settings.BRIEF_SEND_MAX_ATTEMPTS   # full retry budget spent
     assert len(calls["dc"]) == 2                             # the brief + the gap notice
-    assert "DELIVERY GAP" in calls["dc"][1] and "Telegram" in calls["dc"][1]
+    assert "DELIVERY GAP" in str(calls["dc"][1]) and "Telegram" in str(calls["dc"][1])
     rec = records[-1]
     assert rec["channels"] == {"telegram": False, "discord": True}
     assert rec["partial"] is True and rec["notice_sent"] is True
@@ -212,6 +212,11 @@ def test_partial_notice_singular_attempt():
 
 
 def test_partial_notice_is_parse_mode_safe():
-    # Sent verbatim through Telegram's HTML parse mode AND Discord — no markup chars.
+    # Telegram gets well-formed HTML (only whitelisted tags); Discord gets an embed.
+    import re
     note = tg.format_partial_brief_notice("Telegram", "Discord", 3)
-    assert "<" not in note and ">" not in note and "&" not in note
+    tags = set(re.findall(r"</?([a-z]+)", note))
+    assert tags <= {"b", "i", "blockquote"}
+    assert "&" not in note.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "")
+    emb = tg.to_discord(tg.build_partial_brief_card("Telegram", "Discord", 3))["embeds"][0]
+    assert "<" not in emb["description"] and "DELIVERY GAP" in emb["title"]

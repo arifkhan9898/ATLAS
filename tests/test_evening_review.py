@@ -23,7 +23,7 @@ def test_stance_share_and_alert_counts():
 
 def test_format_handles_empty_day():
     txt = review.format_evening_review("2026-12-15", {}, {}, {}, {"_undelivered": 0}, 0, 14)
-    assert "No predictions were logged today" in txt and "Alerts sent:</b> none" in txt
+    assert "No predictions were logged today" in txt and "ALERTS SENT</b>\nNone" in txt
 
 
 def test_format_shows_hit_rates_and_baseline():
@@ -34,9 +34,9 @@ def test_format_shows_hit_rates_and_baseline():
     txt = review.format_evening_review("2026-12-15", summ, summ,
                                        {"AGGRESSIVE": 0.1, "CAUTIOUS": 0.8, "STANDDOWN": 0.1},
                                        {"BREAKING": 2, "_undelivered": 1}, 50, 14)
-    assert "6/9 right = 67%" in txt and "always-long 55%" in txt
-    assert "Cautious 80%" in txt and "breaking 2" in txt and "failed to deliver" in txt
-    assert "XAU +1h: no graded calls" in txt
+    assert "67% (6/9)" in txt and "always-long 55%" in txt and "beating it" in txt
+    assert "Cautious 80%" in txt and "Breaking 2" in txt and "failed to deliver" in txt
+    assert "<b>XAU</b>  +1h no graded calls" in txt
 
 
 def test_build_review_reads_logs(tmp_path, monkeypatch):
@@ -51,9 +51,10 @@ def test_build_review_reads_logs(tmp_path, monkeypatch):
                      "xau": {"bias": "NEUTRAL", "strength": 5, "price": 4000.0, "stale": False}})
     monkeypatch.setattr("src.outputs.outcome_log.read_predictions", lambda a, b: recs)
     monkeypatch.setattr("src.outputs.alert_log.read_alerts", lambda limit=None: [])
-    txt = review.build_evening_review(now)
-    assert "evening review — 2026-12-15" in txt and "Cautious 100%" in txt
-    assert "BTC +1h:" in txt and "right" in txt
+    from src.outputs.message_design import to_telegram
+    txt = to_telegram(review.build_evening_review(now))
+    assert "EVENING REVIEW" in txt and "15 Dec 2026" in txt and "Cautious 100%" in txt
+    assert "<b>BTC</b>  +1h" in txt and "%" in txt
 
 
 def test_send_never_raises(monkeypatch):

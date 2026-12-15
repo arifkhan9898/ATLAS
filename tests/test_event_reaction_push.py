@@ -33,7 +33,7 @@ def test_only_strong_and_shock_push_once():
 
 def test_format_flags_divergence_and_shock():
     text = tg.format_event_reaction_alert(_reaction("SHOCK"))
-    assert "POST-RELEASE READ — SHOCK" in text
+    assert "POST-RELEASE READ" in text and "SHOCK" in text
     assert "DIVERGENCE" in text and "3rd candle" in text
 
 

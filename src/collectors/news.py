@@ -59,7 +59,8 @@ from src.engine.scorer import (
 )
 from src.outputs.alert_log import record_alert
 from src.outputs.discord import send_discord_alert
-from src.outputs.telegram import html_escape, send_telegram_message
+from src.outputs.message_design import build_breaking_card, to_telegram
+from src.outputs.telegram import send_telegram_message
 
 from src.outputs.news_log import record_headline  # noqa: E402 — accuracy #10
 
@@ -68,13 +69,6 @@ logger = logging.getLogger(__name__)
 # Polite UA — some RSS hosts 403 the default httpx agent.
 _USER_AGENT = "ATLAS/1.0 (+breaking-news monitor)"
 
-# Telegram Type C display vocab (CLAUDE.md §9 — arrows: bullish 📈/bearish 📉/mixed ➡️).
-_DIR_ARROW_WORD: dict[str, str] = {
-    "bullish": "📈 Bullish",
-    "bearish": "📉 Bearish",
-    "mixed": "➡️ Mixed",
-}
-_DIVIDER = "─" * 16  # Type C section rule (kept short — alerts are scannable)
 
 # ── The recent-store (in-memory; dedup memory AND the dashboard feed) ─────────
 # Each item:
@@ -380,37 +374,14 @@ def _event_hhmm(item: dict) -> str:
 
 
 def format_breaking_telegram(item: dict) -> str:
-    """Render the §9 Type C breaking alert as a Telegram HTML message.
+    """The §9 Type C breaking alert as Telegram HTML.
 
-    Dynamic text (headline, source, theme) is HTML-escaped (reusing Session 4's
-    html_escape). The impact bar is █×score + ░×(5-score); a "⚠ divergence" tag is
-    appended whenever BTC/XAU oppose, per §8. Closes with the standing rule: wait
-    for the 3rd candle, never chase the first spike.
+    Built from the shared card (``message_design.build_breaking_card``) so Telegram
+    and the Discord embed carry identical content: impact score + bar, theme, source
+    and Dhaka time, BTC/XAU/DXY directions, the divergence flag when BTC/XAU oppose,
+    the standing 3rd-candle rule, and a link to the source article.
     """
-    headline = html_escape(item["headline"])
-    score = int(item["score"])
-    direction = item.get("direction", {})
-    theme = html_escape(direction.get("theme", "general"))
-    source = html_escape(str(item.get("source", "?")))
-    bar = "█" * score + "░" * (5 - score)
-
-    btc = _DIR_ARROW_WORD.get(direction.get("btc"), _DIR_ARROW_WORD["mixed"])
-    xau = _DIR_ARROW_WORD.get(direction.get("xau"), _DIR_ARROW_WORD["mixed"])
-    dxy = _DIR_ARROW_WORD.get(direction.get("dxy"), _DIR_ARROW_WORD["mixed"])
-
-    impact = f"Impact: {score}/5  {bar}   ({theme})"
-    if _is_divergence(direction):
-        impact += "  ⚠ divergence"
-
-    return "\n".join([
-        "🚨 <b>ATLAS BREAKING ALERT</b>",
-        headline,
-        _DIVIDER,
-        f"Source: {source} · {_event_hhmm(item)} Dhaka",
-        impact,
-        f"BTC {btc} · XAU {xau} · DXY {dxy}",
-        "⏱ Wait for the 3rd candle — don't chase the first spike.",
-    ])
+    return to_telegram(build_breaking_card(item))
 
 
 # ═════════════════════════════════════════════════════════════════════════════

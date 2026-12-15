@@ -61,21 +61,27 @@ from src.engine.brain import build_atlas_state
 from src.engine.session import get_day_schedule
 from src.outputs.alert_log import read_alerts, record_alert
 from src.outputs.discord import send_discord_message, validate_discord_config
+from src.outputs.message_design import (
+    DIVERGENCE_LINE,
+    QUALITY_DOT,
+    TIER_DOT,
+    bias_chip,
+    bias_value,
+    card,
+    dir_word,
+    is_divergence,
+    stance_chip,
+    to_discord,
+    to_telegram,
+)
 
 logger = logging.getLogger(__name__)
 
-# ── Display vocab (kept in lockstep with §5 / §7 / §8 values) ─────────────────
-_TIER_EMOJI: dict[int, str] = {1: "🔴", 2: "🟠", 3: "🟡"}
-_QUALITY_EMOJI: dict[str, str] = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴"}
-_BIAS_EMOJI: dict[str, str] = {"BULLISH": "🟢", "BEARISH": "🔴", "NEUTRAL": "➡️"}
-# "if hot" direction → arrow (CLAUDE.md §8 directional table).
-_DIR_ARROW: dict[str, str] = {"bullish": "↑", "bearish": "↓", "mixed": "↔"}
+# Display vocab (dots, direction words, divider) lives in src/outputs/message_design.py
+# so every pushed message reads identically on both channels.
 
 # Inflation prints whose hot read drives the §8 BTC↓ / XAU↑ divergence.
 _DIVERGENCE_KEYWORDS = ("cpi", "pce")
-
-# A section divider (matches the §9 mock). Static template text — never escaped.
-_DIVIDER = "━" * 20
 
 # Time ranges use an en-dash; clause separators use a middle dot. Centralised so
 # every line reads identically.
@@ -247,7 +253,7 @@ def derive_day_posture(todays_events: list[dict]) -> dict:
         ev = tier1[0]
         when = _parse_dhaka(ev["datetime_dhaka"])
         b_start, b_end = compute_blackout_window(when)
-        name = html_escape(ev["name"])
+        name = ev["name"]
         return {
             "label": "CAUTIOUS DAY",
             "emoji": "🟠",
@@ -259,7 +265,7 @@ def derive_day_posture(todays_events: list[dict]) -> dict:
         }
 
     if events:
-        name = html_escape(events[0]["name"])
+        name = events[0]["name"]
         return {
             "label": "NORMAL DAY",
             "emoji": "🟡",
@@ -295,68 +301,64 @@ def compute_blackout_window(event_dhaka_dt: datetime) -> tuple[str, str]:
 
 
 def format_event_line(event: dict) -> str:
-    """One calendar event: time, name, the directional note, and (Tier 1) blackout.
+    """One calendar event as card lines (raw text; the renderer escapes).
 
-        🔴 18:30  US Core PCE Price Index (May)
-            BTC ↓ if hot · XAU ↑ if hot (divergence)
-            Blackout 18:00–19:00
+        🔴 **18:30**  US Core PCE Price Index (May)
+              If hot: BTC 📉 bearish · XAU 📈 bullish  ⚡ divergence
+              ⛔ Blackout 18:00–19:00
 
-    The "(divergence)" tag is added only for CPI/PCE-type events whose BTC/XAU
+    The divergence tag is added only for CPI/PCE-type events whose BTC/XAU
     reactions oppose (§8). Only Tier 1 events carry the blackout line.
     """
     when = _event_hhmm(event)
     tier = event.get("tier", 3)
-    emoji = _TIER_EMOJI.get(tier, "⚪")
-    name = html_escape(event["name"])
-
-    btc_arrow = _DIR_ARROW.get(event.get("btc_dir_if_hot"), "↔")
-    xau_arrow = _DIR_ARROW.get(event.get("xau_dir_if_hot"), "↔")
-    note = f"BTC {btc_arrow} if hot {_DOT} XAU {xau_arrow} if hot"
+    note = (f"If hot: BTC {dir_word(event.get('btc_dir_if_hot'))} {_DOT} "
+            f"XAU {dir_word(event.get('xau_dir_if_hot'))}")
     if _is_divergence_event(event):
-        note += " (divergence)"
-
-    lines = [f"{emoji} {when}  {name}", f"    {note}"]
+        note += "  ⚡ divergence"
+    lines = [f"{TIER_DOT.get(tier, '⚪')} **{when}**  {event['name']}", f"      {note}"]
     if tier == 1:
         b_start, b_end = compute_blackout_window(_parse_dhaka(event["datetime_dhaka"]))
-        lines.append(f"    Blackout {b_start}{_RANGE}{b_end}")
+        lines.append(f"      ⛔ Blackout {b_start}{_RANGE}{b_end}")
     return "\n".join(lines)
 
 
-def format_session_plan(day_schedule: list[dict], todays_events: list[dict]) -> str:
-    """Today's tradeable windows (Dhaka), greens led, with blackouts overlaid.
+def _merge_windows(windows: list[dict]) -> list[tuple[str, str, list[str]]]:
+    """Join back-to-back windows (end == next start) into one span with all names."""
+    merged: list[tuple[str, str, list[str]]] = []
+    for w in windows:
+        if merged and merged[-1][1] == w["start"]:
+            start, _, names = merged[-1]
+            merged[-1] = (start, w["end"], [*names, w["name"]])
+        else:
+            merged.append((w["start"], w["end"], [w["name"]]))
+    return merged
 
-    Leads with the GREEN windows (the ones he'll actually trade, with their
-    times), lists the YELLOW windows compactly by name, and omits the dead RED
-    zones (00:00–06:00, 23:00–00:00) to cut noise. ``display_quality`` is used so
-    the weekend cap (GREEN→YELLOW) is already reflected. A 🔴 BLACKOUT line is
-    appended for each Tier 1 event, labelled with the event name.
+
+def format_session_plan(day_schedule: list[dict], todays_events: list[dict]) -> str:
+    """Today's plan (Dhaka) as card lines, in time order.
+
+    GREEN windows (back-to-back ones merged into one span) and the ⛔ blackout of each
+    Tier 1 event are listed by start time; YELLOW windows follow on one "reduced size"
+    line; the dead RED zones are omitted. ``display_quality`` already carries the
+    weekend cap (GREEN→YELLOW).
     """
     greens = [w for w in day_schedule if w["display_quality"] == "GREEN"]
     yellows = [w for w in day_schedule if w["display_quality"] == "YELLOW"]
-    # RED windows (the dead zones) are intentionally omitted.
 
-    lines: list[str] = []
-    if greens:
-        listed = ", ".join(
-            f"{w['name']} {w['start']}{_RANGE}{w['end']}" for w in greens
-        )
-        lines.append(f"{_QUALITY_EMOJI['GREEN']} Best windows: {listed}")
-    else:
-        # Weekend / forced-down day — no greens to lead with; say so plainly.
-        lines.append(
-            f"{_QUALITY_EMOJI['GREEN']} No green windows today — thin liquidity, keep size light"
-        )
-    if yellows:
-        names = ", ".join(w["name"] for w in yellows)
-        lines.append(f"{_QUALITY_EMOJI['YELLOW']} Also open: {names}")
-
+    timed: list[tuple[str, str]] = []
+    for start, end, names in _merge_windows(greens):
+        label = names[0] if len(names) == 1 else f"{names[0]} → {names[-1]}"
+        timed.append((start, f"{QUALITY_DOT['GREEN']} **{start}{_RANGE}{end}**  {label}"))
     for ev in todays_events or []:
         if ev.get("tier") == 1:
             b_start, b_end = compute_blackout_window(_parse_dhaka(ev["datetime_dhaka"]))
-            name = html_escape(ev["name"])
-            lines.append(
-                f"{_QUALITY_EMOJI['RED']} BLACKOUT {b_start}{_RANGE}{b_end} — {name}"
-            )
+            timed.append((b_start, f"⛔ **{b_start}{_RANGE}{b_end}**  BLACKOUT {_DOT} {ev['name']}"))
+    lines = [line for _, line in sorted(timed, key=lambda t: t[0])]
+    if not greens:
+        lines.insert(0, f"{QUALITY_DOT['YELLOW']} No green windows today — thin liquidity, keep size light")
+    if yellows:
+        lines.append(f"{QUALITY_DOT['YELLOW']} Reduced size: " + ", ".join(w["name"] for w in yellows))
     return "\n".join(lines)
 
 
@@ -367,52 +369,83 @@ def format_bias_line(
     reason: str,
     is_stale: bool = False,
 ) -> str:
-    """One opening-bias line: ``BTC  🟢 Bullish (68) · above VWAP``.
+    """One opening-bias line: ``🟢 **BTC** Bullish 64 · above VWAP``.
 
-    Emoji from bias (BULLISH🟢 / BEARISH🔴 / NEUTRAL➡️). The strength number is
-    shown only for a directional lean (it's the conviction; NEUTRAL has none).
-    The reason is trimmed to its FIRST clause — the brief wants the gist, not the
-    full sentence. A stale snapshot appends "· data stale" so a frozen read is
-    never mistaken for live.
+    The strength is shown only for a directional lean. The reason is trimmed to its
+    FIRST clause (the gist, not the sentence). A stale snapshot appends "⚠ data stale"
+    so a frozen read is never mistaken for live.
     """
-    emoji = _BIAS_EMOJI.get(bias, "➡️")
-    word = bias.title()  # "BULLISH" → "Bullish"
-
-    head = f"{asset_label}  {emoji} {word}"
-    if bias in ("BULLISH", "BEARISH"):
-        head += f" ({strength})"
-
-    clause = (reason or "").split(",")[0].strip()
+    head = bias_chip(asset_label, bias, strength)
+    clause = (reason or "").split(",")[0].split(" · ")[0].strip()
     if clause:
-        # Lower-case just the first character for the calm, mid-sentence read
-        # ("Above VWAP" → "above VWAP"); acronyms like VWAP are untouched.
-        clause = clause[:1].lower() + clause[1:]
-        head += f" {_DOT} {html_escape(clause)}"
+        head += f" {_DOT} {clause[:1].lower() + clause[1:]}"
     if is_stale:
-        head += f" {_DOT} data stale"
+        head += f" {_DOT} ⚠ data stale"
     return head
 
 
 def _best_windows_phrase(day_schedule: list[dict]) -> str:
-    """Name the day's leading green windows for the bottom line (up to two)."""
-    greens = [w["name"] for w in day_schedule if w["display_quality"] == "GREEN"]
-    if not greens:
+    """Name the day's leading green spans for the bottom line (up to two)."""
+    greens = [w for w in day_schedule if w["display_quality"] == "GREEN"]
+    spans = _merge_windows(greens)
+    if not spans:
         return "No green windows today"
-    if len(greens) == 1:
-        return f"Best window: {greens[0]}"
-    return f"Best windows: {greens[0]} and {greens[1]}"
+    words = [f"{s}{_RANGE}{e}" for s, e, _ in spans[:2]]
+    return "Best windows: " + " and ".join(words)
 
 
-def _bottom_line(day_schedule: list[dict], todays_events: list[dict]) -> str:
-    """Closing directive: best windows + news risk + the dashboard reminder."""
-    windows = _best_windows_phrase(day_schedule)
+def _bottom_line(day_schedule: list[dict], todays_events: list[dict]) -> list[str]:
+    """Closing directive lines: best windows, news risk, the dashboard reminder."""
     tier1 = [e for e in (todays_events or []) if e.get("tier") == 1]
     if tier1:
         plural = "s" if len(tier1) > 1 else ""
-        news = f"Respect the {len(tier1)} blackout{plural} above."
+        news = f"Respect the {len(tier1)} blackout{plural} — flat through each print."
     else:
         news = "No high-impact news to dodge."
-    return f"{windows}. {news} Check the dashboard before every entry."
+    return [_best_windows_phrase(day_schedule) + ".", news,
+            "Check the dashboard before every entry."]
+
+
+def build_morning_brief_card(
+    atlas_state: dict,
+    day_schedule: list[dict],
+    todays_events: list[dict],
+) -> dict:
+    """The §9 Type A brief as a card: posture, stance, events, plan, bias, action.
+
+    The opening bias and stance are captioned with the ACTUAL build time and "will
+    evolve" (audit P1) so a starting read is never taken as a fixed call; stale
+    snapshots are flagged on their bias line. None-safe on an empty event list.
+    """
+    when = _parse_dhaka(atlas_state["last_updated"])
+    posture = derive_day_posture(todays_events)
+    brief_time = f"{when:%H:%M}"
+    btc = atlas_state.get("btc", {})
+    xau = atlas_state.get("xau", {})
+
+    sections = [(None, [posture["directive"]])]
+    if atlas_state.get("stance"):
+        sections.append((f"🎯 STANCE AT {brief_time}",
+                         [f"{stance_chip(atlas_state['stance'])} — {atlas_state.get('stance_reason', '')}".rstrip(" —")]))
+    sections.append(("📅 TODAY'S EVENTS",
+                     [format_event_line(ev) for ev in todays_events]
+                     if todays_events else ["None scheduled — no high-impact catalysts."]))
+    sections.append(("⏰ SESSION PLAN (Dhaka)", [format_session_plan(day_schedule, todays_events)]))
+    sections.append((f"📊 OPENING BIAS ({brief_time} — will evolve)", [
+        format_bias_line("BTC", atlas_state["btc_bias"], atlas_state["btc_bias_strength"],
+                         atlas_state["btc_bias_reason"], is_stale=bool(btc.get("is_stale"))),
+        format_bias_line("XAU", atlas_state["xau_bias"], atlas_state["xau_bias_strength"],
+                         atlas_state["xau_bias_reason"], is_stale=bool(xau.get("is_stale"))),
+    ]))
+    return card(
+        "🌅", "MORNING BRIEF",
+        "warning" if posture["label"] == "HIGH-ALERT DAY" else "info",
+        f"{when:%A} {_DOT} {when:%d %b %Y}",
+        tag=f"{posture['emoji']} {posture['label']}",
+        sections=sections,
+        action=_bottom_line(day_schedule, todays_events),
+        time=when,
+    )
 
 
 def format_morning_brief(
@@ -420,66 +453,8 @@ def format_morning_brief(
     day_schedule: list[dict],
     todays_events: list[dict],
 ) -> str:
-    """Assemble the whole §9 Type A brief (Telegram HTML parse mode).
-
-    Order: title + date → day posture → today's events → session plan → opening
-    bias (explicitly captioned "06:00 — will evolve" so a starting read is never
-    taken as a fixed call) → bottom line. Stale snapshots are flagged on their
-    bias line. None-safe: an empty event list renders the "None scheduled" line.
-    """
-    when = _parse_dhaka(atlas_state["last_updated"])
-    posture = derive_day_posture(todays_events)
-    # Audit P1: stamp the ACTUAL build/send time (from the state), not a fixed "06:00" —
-    # so a misfire-grace late brief reads honestly (e.g. "06:41 — will evolve"). For a
-    # normal on-time send this is ~"06:00".
-    brief_time = f"{when:%H:%M}"
-
-    btc = atlas_state.get("btc", {})
-    xau = atlas_state.get("xau", {})
-
-    lines: list[str] = [
-        "🌅 <b>ATLAS MORNING BRIEF</b>",
-        f"{when:%A} {_DOT} {when:%d %b %Y} {_DOT} Dhaka",
-        "",
-        _DIVIDER,
-        f"{posture['emoji']} <b>{posture['label']}</b>",
-        posture["directive"],
-        _DIVIDER,
-        "",
-        "📅 <b>TODAY'S EVENTS</b>",
-    ]
-
-    if todays_events:
-        lines.extend(format_event_line(ev) for ev in todays_events)
-    else:
-        lines.append("None scheduled — no high-impact catalysts.")
-
-    lines += [
-        "",
-        "⚡ <b>SESSION PLAN (Dhaka)</b>",
-        format_session_plan(day_schedule, todays_events),
-        "",
-        f"📊 <b>OPENING BIAS ({brief_time} — will evolve)</b>",
-        format_bias_line(
-            "BTC",
-            atlas_state["btc_bias"],
-            atlas_state["btc_bias_strength"],
-            atlas_state["btc_bias_reason"],
-            is_stale=bool(btc.get("is_stale")),
-        ),
-        format_bias_line(
-            "XAU",
-            atlas_state["xau_bias"],
-            atlas_state["xau_bias_strength"],
-            atlas_state["xau_bias_reason"],
-            is_stale=bool(xau.get("is_stale")),
-        ),
-        "",
-        _DIVIDER,
-        "📌 <b>BOTTOM LINE</b>",
-        _bottom_line(day_schedule, todays_events),
-    ]
-    return "\n".join(lines)
+    """The §9 Type A brief as Telegram HTML (see build_morning_brief_card)."""
+    return to_telegram(build_morning_brief_card(atlas_state, day_schedule, todays_events))
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -542,24 +517,29 @@ def _html_to_plain(html: str) -> str:
     return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
 
-def format_partial_brief_notice(failed_channel: str, delivered_channel: str,
-                                attempts: int) -> str:
-    """Ops notice for a PARTIAL brief delivery — plain text, safe on both channels.
+def build_partial_brief_card(failed_channel: str, delivered_channel: str,
+                             attempts: int) -> dict:
+    """Ops card for a PARTIAL brief delivery, sent through the channel that worked.
 
-    Sent through the channel that DID deliver when the other missed the Morning Brief
-    after its retries: a single-channel loss at 06:00 is otherwise invisible (absence
-    reads as a quiet morning, not a failure — the exact 2026-07-03 incident). Plain
-    text with no <, >, or & so the one string survives Telegram's HTML parse mode
-    and Discord unchanged.
+    A single-channel loss at 06:00 is otherwise invisible (absence reads as a quiet
+    morning, not a failure — the 2026-07-03 incident).
     """
     plural = "attempts" if attempts != 1 else "attempt"
-    return (
-        f"⚠ MORNING BRIEF DELIVERY GAP\n"
-        f"Today's brief FAILED on {failed_channel} after {attempts} {plural} — "
-        f"it WAS delivered here on {delivered_channel}.\n"
-        f"Action: read the brief here; treat {failed_channel} as unreliable until "
-        f"its next alert arrives."
+    return card(
+        "📭", "DELIVERY GAP", "notice",
+        f"Morning brief FAILED on {failed_channel}",
+        sections=[(None, [f"{attempts} {plural} on {failed_channel} failed — it WAS "
+                          f"delivered here on {delivered_channel}."])],
+        action=[f"Read the brief here; treat {failed_channel} as unreliable until "
+                f"its next alert arrives."],
+        time=_dhaka_now(),
     )
+
+
+def format_partial_brief_notice(failed_channel: str, delivered_channel: str,
+                                attempts: int) -> str:
+    """Telegram HTML of the delivery-gap card (kept for callers/tests)."""
+    return to_telegram(build_partial_brief_card(failed_channel, delivered_channel, attempts))
 
 
 async def _send_with_retry(send_once, channel: str, max_attempts: int) -> bool:
@@ -584,7 +564,7 @@ async def generate_and_send_brief(collector) -> bool:
     """Build the brief from LIVE state and send it to BOTH channels. True if any delivered.
 
     Assembles the full AtlasState + day schedule + today's events for the current Dhaka
-    day, sends the HTML version to Telegram and a plain-text mirror to Discord (§9 —
+    day, sends the card as Telegram HTML and as a Discord embed (§9 —
     "Discord mirrors all three"), and records it to the alert log. Stale / unavailable
     snapshots don't block the send (CLAUDE.md §11 graceful degradation).
     """
@@ -599,8 +579,9 @@ async def generate_and_send_brief(collector) -> bool:
     day_schedule = get_day_schedule(now)
     todays_events = get_events_for_day(now)
 
-    text = format_morning_brief(state, day_schedule, todays_events)
-    plain = _html_to_plain(text)
+    brief = build_morning_brief_card(state, day_schedule, todays_events)
+    text = to_telegram(brief)
+    embed = to_discord(brief)
 
     # Audit A4 (per-channel): each channel retries its OWN transient failures up to
     # BRIEF_SEND_MAX_ATTEMPTS — §9 promises the brief on BOTH channels, so Discord
@@ -611,7 +592,7 @@ async def generate_and_send_brief(collector) -> bool:
     tg_ok, dc_ok = await asyncio.gather(
         _send_with_retry(lambda: send_telegram_message(text, label="Morning Brief"),
                          "Telegram", tg_attempts),
-        _send_with_retry(lambda: send_discord_message(plain), "Discord", dc_attempts),
+        _send_with_retry(lambda: send_discord_message(embed), "Discord", dc_attempts),
     )
 
     # Exactly one channel missed the brief → say so through the one that worked
@@ -622,11 +603,12 @@ async def generate_and_send_brief(collector) -> bool:
         delivered_on = "Discord" if not tg_ok else "Telegram"
         logger.warning("Morning Brief: %s failed after %d attempt(s) — notifying via %s",
                        failed, attempts, delivered_on)
-        notice = format_partial_brief_notice(failed, delivered_on, attempts)
+        notice = build_partial_brief_card(failed, delivered_on, attempts)
         if tg_ok:
-            notice_sent = await send_telegram_message(notice, label="brief delivery-gap notice")
+            notice_sent = await send_telegram_message(to_telegram(notice),
+                                                      label="brief delivery-gap notice")
         else:
-            notice_sent = await send_discord_message(notice)
+            notice_sent = await send_discord_message(to_discord(notice))
 
     record = {
         "type": "MORNING_BRIEF",
@@ -701,12 +683,10 @@ def should_send_pre_event(minutes, event_id, sent_ids) -> bool:
     )
 
 
-def _event_dir_line(name: str) -> str:
-    """One "If hot" line for an event, with the §8 divergence flagged."""
+def _event_dirs(name: str) -> tuple[str, str, bool]:
+    """(btc_dir, xau_dir, divergence) for an event title (§8)."""
     btc_dir, xau_dir = derive_directional_bias(name)
-    divergence = {btc_dir, xau_dir} == {"bullish", "bearish"}
-    return (f"If hot: BTC {btc_dir} · XAU {xau_dir}"
-            + (" — DIVERGENCE (the exploitable BTC-down / XAU-up split)" if divergence else ""))
+    return btc_dir, xau_dir, is_divergence(btc_dir, xau_dir)
 
 
 def simultaneous_tier1_events(event: dict, day_events: list[dict]) -> list[dict]:
@@ -725,15 +705,15 @@ def simultaneous_tier1_events(event: dict, day_events: list[dict]) -> list[dict]
     ]
 
 
-def format_pre_event_warning(
+def build_pre_event_card(
     event: dict, minutes: int, now: datetime, co_events: list[dict] | None = None
-) -> str:
-    """§9 Type B Pre-Event Warning — PLAIN text (sent to both channels).
+) -> dict:
+    """§9 Type B Pre-Event Warning card.
 
-    Names the event, minutes until + Dhaka time, tier, the expected-if-hot BTC/XAU
-    directions (the §8 CPI/PCE divergence flagged), and the explicit standdown window.
-    ``co_events`` (A7) are other Tier-1 events in the same slot — each is named with
-    its own directions so a simultaneous release is never silently dropped.
+    Event, minutes until + Dhaka time, tier, the expected-if-hot BTC/XAU directions
+    (the §8 CPI/PCE divergence flagged) and the explicit standdown time. ``co_events``
+    (A7) are other Tier-1 events in the same slot — each is named with its own
+    directions so a simultaneous release is never silently dropped.
     """
     co_events = co_events or []
     name = event.get("name", "event")
@@ -746,23 +726,38 @@ def format_pre_event_warning(
         except (ValueError, TypeError):
             event_time = ""
     standdown_at = now + timedelta(minutes=max(0, minutes - STANDDOWN_MINUTES))
-    when = f" in {minutes} min" + (f" — {event_time} Dhaka" if event_time else "")
+    when = f"in {minutes} min" + (f" — {event_time} Dhaka" if event_time else "")
+    severity = "critical" if minutes <= STANDDOWN_MINUTES else "warning"
+    fields, sections = [], []
     if not co_events:
-        lines = ["⚠️ ATLAS PRE-EVENT WARNING", f"{name} (Tier {tier}){when}",
-                 _event_dir_line(name)]
+        headline = f"{name} {when}"
+        btc_dir, xau_dir, div = _event_dirs(name)
+        fields = [("BTC if hot", dir_word(btc_dir), True), ("XAU if hot", dir_word(xau_dir), True)]
+        if div:
+            sections.append((None, [DIVERGENCE_LINE]))
     else:
-        lines = ["⚠️ ATLAS PRE-EVENT WARNING",
-                 f"{1 + len(co_events)} Tier-1 releases at once{when}:"]
+        headline = f"{1 + len(co_events)} Tier-1 releases at once {when}"
         for e in [event, *co_events]:
-            e_name = e.get("name", "event")
-            lines.append(f"• {e_name} (Tier {e.get('tier', 1)}) — {_event_dir_line(e_name)}")
-        lines.append("Simultaneous prints can conflict — expect a whipsaw on the release.")
-    lines += [
-        f"Stand down from {standdown_at:%H:%M} through the print.",
-        "Wait for the 3rd candle; never trade the first 1-2 (retail noise).",
-        "ATLAS · advisory only",
-    ]
-    return "\n".join(lines)
+            btc_dir, xau_dir, div = _event_dirs(e.get("name", "event"))
+            line = f"If hot: BTC {dir_word(btc_dir)} {_DOT} XAU {dir_word(xau_dir)}"
+            sections.append((f"{TIER_DOT.get(e.get('tier', 1), '🔴')} {e.get('name', 'event')}",
+                             [line] + ([DIVERGENCE_LINE] if div else [])))
+        sections.append((None, ["Simultaneous prints can conflict — expect a whipsaw on the release."]))
+    return card(
+        "⚠️", "PRE-EVENT WARNING", severity, headline,
+        tag=f"{TIER_DOT.get(tier, '🔴')} TIER {tier}",
+        fields=fields, sections=sections,
+        action=[f"Stand down from **{standdown_at:%H:%M}** through the print.",
+                "Trade the 3rd candle — never the first 1-2 (retail noise)."],
+        time=now,
+    )
+
+
+def format_pre_event_warning(
+    event: dict, minutes: int, now: datetime, co_events: list[dict] | None = None
+) -> str:
+    """Telegram HTML of the pre-event card (see build_pre_event_card)."""
+    return to_telegram(build_pre_event_card(event, minutes, now, co_events))
 
 
 async def check_and_send_pre_event(sent_ids: set) -> bool:
@@ -785,9 +780,9 @@ async def check_and_send_pre_event(sent_ids: set) -> bool:
         co_events = simultaneous_tier1_events(event, get_events_for_day(event_day))
     except (ValueError, TypeError):
         co_events = []
-    text = format_pre_event_warning(event, minutes, now, co_events)
-    tg_ok = await send_telegram_message(html_escape(text), label="Pre-Event Warning")
-    dc_ok = await send_discord_message(text)
+    warning = build_pre_event_card(event, minutes, now, co_events)
+    tg_ok = await send_telegram_message(to_telegram(warning), label="Pre-Event Warning")
+    dc_ok = await send_discord_message(to_discord(warning))
     # A6/LC5: persist the warn so a restart in-window doesn't re-send it. A7: the
     # simultaneous events were named in this warning → mark them warned too.
     for e in [event, *co_events]:
@@ -829,23 +824,37 @@ def should_push_stance_change(old: str | None, new: str | None) -> bool:
     return _STANCE_ESCALATION_RANK.get(new, 0) > _STANCE_ESCALATION_RANK.get(old, 0)
 
 
-def format_stance_change(old: str, new: str, state: dict) -> str:
-    """Render the stance-change alert as PLAIN text (sent to both channels).
+_STANCE_ACTION = {
+    "STANDDOWN": "No new entries. Flatten or protect open positions until the stance clears.",
+    "CAUTIOUS": "Cut size; take only A-grade setups in the green windows.",
+    "AGGRESSIVE": "Full size allowed on confirmed setups.",
+}
 
-    Names the transition + the binding reason, the current session, and the per-asset
-    bias one-liners, so the message is self-contained (a trader not on the cockpit
-    still gets the full picture). Pure — no I/O.
+
+def build_stance_change_card(old: str, new: str, state: dict) -> dict:
+    """Stance-change card: the transition, the binding reason, session, both biases.
+
+    Self-contained so a trader off the cockpit still gets the full picture. Pure.
     """
-    emoji = _STANCE_EMOJI.get(new, "•")
-    lines = [
-        f"{emoji} ATLAS STANCE CHANGE — {old} → {new}",
-        state.get("stance_reason", ""),
-        f"Session: {state.get('session_name', '?')} ({state.get('session_quality', '?')})",
-        f"BTC {state.get('btc_bias', '?')} {state.get('btc_bias_strength', '')} · "
-        f"XAU {state.get('xau_bias', '?')} {state.get('xau_bias_strength', '')}".strip(),
-        "ATLAS · advisory only",
-    ]
-    return "\n".join(line for line in lines if line)
+    quality = state.get("session_quality", "?")
+    return card(
+        _STANCE_EMOJI.get(new, "•"), "STANCE CHANGE",
+        "critical" if new == "STANDDOWN" else "warning",
+        f"{old} → {new}",
+        sections=[(None, [line for line in (
+            state.get("stance_reason", ""),
+            f"Session: {state.get('session_name', '?')} {_DOT} {QUALITY_DOT.get(quality, '⚪')} {quality}",
+        ) if line])],
+        fields=[("BTC", bias_value(state.get("btc_bias"), state.get("btc_bias_strength")), True),
+                ("XAU", bias_value(state.get("xau_bias"), state.get("xau_bias_strength")), True)],
+        action=[_STANCE_ACTION.get(new, "Check the dashboard.")],
+        time=_dhaka_now(),
+    )
+
+
+def format_stance_change(old: str, new: str, state: dict) -> str:
+    """Telegram HTML of the stance-change card."""
+    return to_telegram(build_stance_change_card(old, new, state))
 
 
 async def send_stance_change_alert(old: str, new: str, state: dict) -> bool:
@@ -854,9 +863,9 @@ async def send_stance_change_alert(old: str, new: str, state: dict) -> bool:
     Mirrors check_and_send_pre_event's delivery + logging shape. Returns True iff at
     least one channel delivered.
     """
-    text = format_stance_change(old, new, state)
-    tg_ok = await send_telegram_message(html_escape(text), label="Stance Change")
-    dc_ok = await send_discord_message(text)
+    alert = build_stance_change_card(old, new, state)
+    tg_ok = await send_telegram_message(to_telegram(alert), label="Stance Change")
+    dc_ok = await send_discord_message(to_discord(alert))
     record_alert({
         "type": "STANCE_CHANGE",
         "delivered": tg_ok or dc_ok,
@@ -897,23 +906,27 @@ def should_push_event_reaction(reaction: dict, sent_keys: set) -> bool:
     )
 
 
-def format_event_reaction_alert(reaction: dict) -> str:
-    """Plain-text post-release read (both channels): the graded print + §8 legs + action."""
+def build_event_reaction_card(reaction: dict) -> dict:
+    """Post-release card: the graded print, the §8 legs, and the action."""
     level = reaction.get("level", "")
-    lines = [
-        "📊 ATLAS POST-RELEASE READ" + (" — SHOCK" if level == "SHOCK" else ""),
-        f"{reaction.get('name', 'event')} printed {reaction.get('time', '')} Dhaka",
-        reaction.get("phrase", ""),
-    ]
+    lines = [reaction.get("phrase", "")]
     if reaction.get("divergence"):
-        lines.append("DIVERGENCE — BTC and XAU expected to move in OPPOSITE directions.")
+        lines.append(DIVERGENCE_LINE)
     if level == "SHOCK":
         lines.append("SHOCK print — stance capped at CAUTIOUS; expect whipsaw.")
-    lines += [
-        "Confirmation, not a trigger: wait for the 3rd candle before acting.",
-        "ATLAS · advisory only",
-    ]
-    return "\n".join(lines)
+    return card(
+        "📊", "POST-RELEASE READ", "critical" if level == "SHOCK" else "warning",
+        f"{reaction.get('name', 'event')} printed {reaction.get('time', '')} Dhaka",
+        tag=level or None,
+        sections=[(None, [x for x in lines if x])],
+        action=["Confirmation, not a trigger: wait for the 3rd candle before acting."],
+        time=_dhaka_now(),
+    )
+
+
+def format_event_reaction_alert(reaction: dict) -> str:
+    """Telegram HTML of the post-release card."""
+    return to_telegram(build_event_reaction_card(reaction))
 
 
 async def check_and_send_event_reactions(reactions: list[dict], sent_keys: set) -> int:
@@ -927,9 +940,9 @@ async def check_and_send_event_reactions(reactions: list[dict], sent_keys: set) 
         try:
             if not should_push_event_reaction(reaction, sent_keys):
                 continue
-            text = format_event_reaction_alert(reaction)
-            tg_ok = await send_telegram_message(html_escape(text), label="Event Reaction")
-            dc_ok = await send_discord_message(text)
+            alert = build_event_reaction_card(reaction)
+            tg_ok = await send_telegram_message(to_telegram(alert), label="Event Reaction")
+            dc_ok = await send_discord_message(to_discord(alert))
             sent_keys.add(reaction_key(reaction))
             record_alert({
                 "type": "EVENT_REACTION",
