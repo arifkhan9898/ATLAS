@@ -164,6 +164,13 @@ POST_EVENT_BLACKOUT_MINUTES = 30  # blackout extends this many minutes AFTER an 
 TELEGRAM_API_BASE = "https://api.telegram.org"  # Bot API host (no trailing slash)
 TELEGRAM_TIMEOUT = 15      # httpx POST timeout for the Bot API (seconds)
 
+# Accuracy #12 — evening review: how today's calls actually did (graded from the
+# outcome log), how long each stance held, and what alerts went out. Sent to both
+# channels at 23:40 Dhaka (inside NY Close, before the Dead Zone).
+EVENING_REVIEW_HOUR = 23
+EVENING_REVIEW_MINUTE = 40
+EVENING_REVIEW_ROLLING_DAYS = 14   # the rolling-accuracy line under today's numbers
+
 # ── Price collector (CLAUDE.md §6, Session 2 — prices.py) ────────────────────
 # Binance market-data plumbing. PAXGUSDT is the XAUUSD proxy (§2). All values are
 # named here so prices.py carries no magic numbers (§11).
