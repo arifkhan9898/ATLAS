@@ -449,3 +449,57 @@ def test_check_and_send_pre_event_fires_once_then_dedups(monkeypatch):
     # Same event still in-window → deduped, nothing more sent.
     assert asyncio.run(tg.check_and_send_pre_event(sent_ids)) is False
     assert len(sends) == 2                                # unchanged
+
+
+# ── A7: simultaneous Tier-1 events are all named ─────────────────────────────
+def test_simultaneous_tier1_events_finds_same_slot_only():
+    gdp = {"event_id": "GDP_1", "name": "US GDP Advance (Q1)", "tier": 1,
+           "datetime_dhaka": "2027-04-29T18:30:00+06:00"}
+    pce = {"event_id": "PCE_1", "name": "US Core PCE Price Index (Mar)", "tier": 1,
+           "datetime_dhaka": "2027-04-29T18:30:00+06:00"}
+    fomc = {"event_id": "FOMC_1", "name": "FOMC Rate Decision", "tier": 1,
+            "datetime_dhaka": "2027-04-29T00:00:00+06:00"}
+    ppi = {"event_id": "PPI_1", "name": "US PPI", "tier": 2,
+           "datetime_dhaka": "2027-04-29T18:30:00+06:00"}
+    assert tg.simultaneous_tier1_events(gdp, [gdp, pce, fomc, ppi]) == [pce]
+
+
+def test_format_pre_event_warning_names_every_simultaneous_event():
+    now = datetime(2027, 4, 29, 18, 0, tzinfo=DHAKA)
+    gdp = {"event_id": "GDP_1", "name": "US GDP Advance (Q1)", "tier": 1,
+           "datetime_dhaka": "2027-04-29T18:30:00+06:00"}
+    pce = {"event_id": "PCE_1", "name": "US Core PCE Price Index (Mar)", "tier": 1,
+           "datetime_dhaka": "2027-04-29T18:30:00+06:00"}
+    text = tg.format_pre_event_warning(gdp, 30, now, [pce])
+    assert "2 Tier-1 releases at once" in text
+    assert "US GDP Advance (Q1)" in text and "US Core PCE Price Index (Mar)" in text
+    assert "DIVERGENCE" in text          # the PCE leg still carries the §8 split
+    assert "Stand down" in text
+
+
+def test_check_and_send_pre_event_marks_co_events_warned(monkeypatch):
+    import asyncio
+
+    gdp = {"event_id": "GDP_1", "name": "US GDP Advance (Q1)", "tier": 1,
+           "datetime_dhaka": "2027-04-29T18:30:00+06:00"}
+    pce = {"event_id": "PCE_1", "name": "US Core PCE Price Index (Mar)", "tier": 1,
+           "datetime_dhaka": "2027-04-29T18:30:00+06:00"}
+    sends, logged = [], []
+    monkeypatch.setattr(tg, "get_next_tier1_event", lambda now: (gdp, 30))
+    monkeypatch.setattr(tg, "get_events_for_day", lambda d: [gdp, pce])
+
+    async def fake_tg(text, *, label="x"):
+        sends.append(text)
+        return True
+
+    async def fake_dc(content):
+        return True
+
+    monkeypatch.setattr(tg, "send_telegram_message", fake_tg)
+    monkeypatch.setattr(tg, "send_discord_message", fake_dc)
+    monkeypatch.setattr(tg, "record_alert", lambda r: logged.append(r))
+    sent_ids = set()
+    assert asyncio.run(tg.check_and_send_pre_event(sent_ids)) is True
+    assert {"GDP_1", "PCE_1"} <= sent_ids
+    assert "Core PCE" in sends[0]
+    assert "+" in logged[0]["headline"]

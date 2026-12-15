@@ -697,15 +697,43 @@ def should_send_pre_event(minutes, event_id, sent_ids) -> bool:
     )
 
 
-def format_pre_event_warning(event: dict, minutes: int, now: datetime) -> str:
+def _event_dir_line(name: str) -> str:
+    """One "If hot" line for an event, with the §8 divergence flagged."""
+    btc_dir, xau_dir = derive_directional_bias(name)
+    divergence = {btc_dir, xau_dir} == {"bullish", "bearish"}
+    return (f"If hot: BTC {btc_dir} · XAU {xau_dir}"
+            + (" — DIVERGENCE (the exploitable BTC-down / XAU-up split)" if divergence else ""))
+
+
+def simultaneous_tier1_events(event: dict, day_events: list[dict]) -> list[dict]:
+    """Audit A7: the OTHER Tier-1 events printing in the SAME slot as ``event``.
+
+    get_next_tier1_event returns one ``min``; a genuine same-time collision (e.g. GDP
+    Advance + Core PCE, which BEA now releases together) must be named too. Pure.
+    """
+    slot = event.get("datetime_dhaka")
+    own_id = event.get("event_id") or event.get("name")
+    return [
+        e for e in day_events
+        if e.get("tier") == 1
+        and e.get("datetime_dhaka") == slot
+        and (e.get("event_id") or e.get("name")) != own_id
+    ]
+
+
+def format_pre_event_warning(
+    event: dict, minutes: int, now: datetime, co_events: list[dict] | None = None
+) -> str:
     """§9 Type B Pre-Event Warning — PLAIN text (sent to both channels).
 
     Names the event, minutes until + Dhaka time, tier, the expected-if-hot BTC/XAU
     directions (the §8 CPI/PCE divergence flagged), and the explicit standdown window.
+    ``co_events`` (A7) are other Tier-1 events in the same slot — each is named with
+    its own directions so a simultaneous release is never silently dropped.
     """
+    co_events = co_events or []
     name = event.get("name", "event")
     tier = event.get("tier", 1)
-    btc_dir, xau_dir = derive_directional_bias(name)
     event_time = ""
     dt_str = event.get("datetime_dhaka")
     if dt_str:
@@ -714,13 +742,18 @@ def format_pre_event_warning(event: dict, minutes: int, now: datetime) -> str:
         except (ValueError, TypeError):
             event_time = ""
     standdown_at = now + timedelta(minutes=max(0, minutes - STANDDOWN_MINUTES))
-    divergence = {btc_dir, xau_dir} == {"bullish", "bearish"}
-    lines = [
-        "⚠️ ATLAS PRE-EVENT WARNING",
-        f"{name} (Tier {tier}) in {minutes} min"
-        + (f" — {event_time} Dhaka" if event_time else ""),
-        f"If hot: BTC {btc_dir} · XAU {xau_dir}"
-        + (" — DIVERGENCE (the exploitable BTC-down / XAU-up split)" if divergence else ""),
+    when = f" in {minutes} min" + (f" — {event_time} Dhaka" if event_time else "")
+    if not co_events:
+        lines = ["⚠️ ATLAS PRE-EVENT WARNING", f"{name} (Tier {tier}){when}",
+                 _event_dir_line(name)]
+    else:
+        lines = ["⚠️ ATLAS PRE-EVENT WARNING",
+                 f"{1 + len(co_events)} Tier-1 releases at once{when}:"]
+        for e in [event, *co_events]:
+            e_name = e.get("name", "event")
+            lines.append(f"• {e_name} (Tier {e.get('tier', 1)}) — {_event_dir_line(e_name)}")
+        lines.append("Simultaneous prints can conflict — expect a whipsaw on the release.")
+    lines += [
         f"Stand down from {standdown_at:%H:%M} through the print.",
         "Wait for the 3rd candle; never trade the first 1-2 (retail noise).",
         "ATLAS · advisory only",
@@ -743,17 +776,25 @@ async def check_and_send_pre_event(sent_ids: set) -> bool:
     event_id = event.get("event_id") or event.get("name")
     if not should_send_pre_event(minutes, event_id, sent_ids):
         return False
-    text = format_pre_event_warning(event, minutes, now)
+    try:
+        event_day = datetime.fromisoformat(str(event.get("datetime_dhaka")))
+        co_events = simultaneous_tier1_events(event, get_events_for_day(event_day))
+    except (ValueError, TypeError):
+        co_events = []
+    text = format_pre_event_warning(event, minutes, now, co_events)
     tg_ok = await send_telegram_message(html_escape(text), label="Pre-Event Warning")
     dc_ok = await send_discord_message(text)
-    sent_ids.add(event_id)
-    # A6/LC5: persist the warn so a restart in-window doesn't re-send it.
-    _persist_pre_event_sent(event_id, event.get("datetime_dhaka", ""))
+    # A6/LC5: persist the warn so a restart in-window doesn't re-send it. A7: the
+    # simultaneous events were named in this warning → mark them warned too.
+    for e in [event, *co_events]:
+        e_id = e.get("event_id") or e.get("name")
+        sent_ids.add(e_id)
+        _persist_pre_event_sent(e_id, e.get("datetime_dhaka", ""))
     record_alert({
         "type": "PRE_EVENT",
         "delivered": tg_ok or dc_ok,
         "channels": {"telegram": tg_ok, "discord": dc_ok},
-        "headline": event.get("name", ""),
+        "headline": " + ".join(e.get("name", "") for e in [event, *co_events]),
         "minutes": minutes,
     })
     return tg_ok or dc_ok
