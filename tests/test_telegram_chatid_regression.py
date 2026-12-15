@@ -184,6 +184,15 @@ def test_live_env_chat_id_is_deliverable():
     NOTE: CLAUDE.md invariant #8's "75 characters" measured the RAW .env line, which
     carries an inline `# comment`; python-dotenv strips it, so the value actually used
     is a valid 10-digit id. This guard asserts the *effective* value, not the raw line.
+
+    Skipped only when NO Telegram config exists at all (no .env and neither secret in
+    the environment — a fresh clone / CI without secrets). Any config that IS present
+    is still validated, so a regressed .env keeps failing loudly.
     """
+    env_file = settings._PROJECT_ROOT / ".env"
+    if not env_file.exists() and not (
+        settings.get_secret("TELEGRAM_BOT_TOKEN") or settings.get_secret("TELEGRAM_CHAT_ID")
+    ):
+        pytest.skip("no .env and no Telegram secrets in the environment — nothing to validate")
     ok, reason = tg.validate_telegram_config()   # reads the live token + chat id
     assert ok, f"Live Telegram config is not deliverable: {reason}"
