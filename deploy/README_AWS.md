@@ -204,6 +204,50 @@ needs tmux):
 If SSH drops while attached, nothing is lost — log back in and `tmux attach -t <name>`
 puts you exactly where you were.
 
+## 8b. One checkout only — consolidate a tmux-run box onto systemd
+
+The 2026-07-03 investigation found ATLAS running **in tmux from `~/Bots/ATLAS`** while
+`atlas.service` (enabled, inactive) points at **`~/atlas`**. A reboot would silently
+start the *other* checkout — different code, a different `.env`, a different `data/`
+(alert log, pre-event dedup, kill-switch file). Run this once to keep exactly one:
+
+```bash
+# 1. See what is actually running and where.
+tmux ls                                   # the manual run, if any
+systemctl show atlas -p WorkingDirectory  # where systemd would start it
+ls -d ~/atlas ~/Bots/ATLAS 2>/dev/null    # which checkouts exist
+
+# 2. Pick the checkout that has the CURRENT code + your real .env (normally the one
+#    tmux was running). Bring it up to date and give it its own venv.
+cd ~/Bots/ATLAS                           # ← the one you keep
+git pull
+python3 -m venv venv && venv/bin/pip install -r requirements.txt
+
+# 3. Stop the manual run so port 8000 is free.
+tmux kill-session -t <name>               # name from `tmux ls`
+
+# 4. Point systemd at the kept checkout (edit the three /home/ubuntu/atlas paths:
+#    WorkingDirectory=, ExecStart=, and the venv in ExecStart=).
+sudo cp deploy/atlas.service /etc/systemd/system/atlas.service
+sudo sed -i 's#/home/ubuntu/atlas#/home/ubuntu/Bots/ATLAS#g' /etc/systemd/system/atlas.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now atlas
+systemctl show atlas -p WorkingDirectory  # must print the kept path
+
+# 5. Retire the other checkout (copy data/ across first if it holds the history you want).
+mv ~/atlas ~/atlas.retired                # delete later once you're sure
+```
+
+Then do the §7 reboot proof. From here on, never start `python -m src.main` by hand
+except for the stop-service debugging recipe in §8.
+
+**Hosts the service needs outbound** (EC2 default egress allows all; listed for
+locked-down VPCs): `data-api.binance.vision` + `api.binance.com` (REST seed) / `stream.binance.com:9443` (prices, PAXG
+bookTicker spread), `nfs.faireconomy.media` (calendar), the 10 RSS feed hosts,
+`api.telegram.org`, `discord.com`, and the OPTIONAL macro sources
+`query1.finance.yahoo.com` (DXY) and `api.stlouisfed.org` (US10Y — needs a free
+`FRED_API_KEY` in `.env`; without it US10Y just shows "—").
+
 ## Troubleshooting
 
 - **Port 8000 unreachable** — three usual causes, in order: security-group inbound

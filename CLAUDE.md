@@ -45,7 +45,8 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
 ## DOMAIN INVARIANTS — NEVER VIOLATE
 
 > These are the load-bearing truths of ATLAS. Every one below was verified against
-> the codebase on **2026-07-01** (test baseline **438 passing**, see item 7). A
+> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **714
+> passing**, see item 7). A
 > `✅ CONFIRMED` invariant is currently true and must stay true. A `⚠️ DRIFTED` /
 > `⚠️ PARTIAL` invariant is where the stated rule and the code have diverged — treat
 > those as open findings, not settled fact. Re-verify (with fresh `file:line` cites)
@@ -72,7 +73,8 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
 
 3. **Inputs synthesized into the stance** — economic calendar, session clock, Binance
    WS prices, RSS breaking news. ✅ CONFIRMED present, with two clarifications:
-   - Calendar = hardcoded baseline (`config/events_2026.py`) **+** live *faireconomy
+   - Calendar = hardcoded baseline (`config/events_2026.py` + `config/events_2027.py`,
+     both seeded into `calendar._HARDCODED_EVENTS`) **+** live *faireconomy
      weekly JSON feed* (Forex Factory data) at
      [config/settings.py:177](config/settings.py#L177). ⚠️ It is a **JSON feed, not a
      scrape** — do not describe it as scraping.
@@ -103,20 +105,21 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
      UI invariant — see the audit-severity rule below.**
 
 5. **XAUUSD spread widens outside London — the clock/stance must not treat all hours as
-   equal liquidity.** ⚠️ PARTIAL / DRIFTED — flag for review.
-   - The session clock **does** penalize non-London hours, but *uniformly for both
-     assets*: Dead Zone/NY Close → RED, Asia/Pre-London → YELLOW, London windows →
-     GREEN ([config/settings.py:38-49](config/settings.py#L38-L49)). So off-London
-     hours are down-graded, which indirectly covers thin-gold periods.
-   - **BUT there is no XAU-specific spread/liquidity model tied to London hours.** The
-     only gold-specific tuning is *volatility*, not spread: `ATR_SPIKE_PERCENTILE_XAU`
-     ([config/settings.py:94](config/settings.py#L94), used in `_desk_volatility`
-     [src/engine/brain.py:125-142](src/engine/brain.py#L125-L142)) and the longer 48h
-     kline window `KLINE_SEED_LIMIT_BY_SYMBOL`
-     ([config/settings.py:134](config/settings.py#L134)). Neither models bid/ask spread
-     widening for PAXG outside London. **Open finding: the invariant as stated
-     ("accounts for XAU spread widening outside London") is only partially satisfied —
-     the time-of-day quality bands help, but no explicit gold-spread awareness exists.**
+   equal liquidity.** ✅ CONFIRMED (resolved 2026-12-15; was PARTIAL).
+   - The session clock penalizes non-London hours for both assets (Dead Zone/NY Close →
+     RED, Asia/Pre-London → YELLOW, London windows → GREEN,
+     [config/settings.py](config/settings.py) `SESSION_WINDOWS`).
+   - **Gold-specific spread awareness now exists.** The collector subscribes
+     `paxgusdt@bookTicker` (gold only, `SPREAD_SYMBOLS`) and the snapshot carries
+     `spread_bps` via pure `compute_spread_bps`
+     ([src/collectors/prices.py:188](src/collectors/prices.py#L188)) — None when there is
+     no quote or the quote is older than `SPREAD_STALE_SECONDS` (never a fabricated tight
+     spread). The api seam `assess_xau_liquidity` → `state["xau_liquidity"]`
+     (NORMAL/THIN/UNKNOWN + `in_london`) and `clamp_stance_for_xau_spread`
+     ([src/outputs/api.py:497-560](src/outputs/api.py#L497)) add a WARNING on a THIN book
+     and cap an XAU-driven AGGRESSIVE at CAUTIOUS (escalate-only, brain.py untouched).
+   - **Tuning still open:** `XAU_SPREAD_WIDE_BPS = 8.0` is a first cut — calibrate it from
+     live `spread_bps` readings on the EC2 box.
 
 6. **CVD / taker-flow sign convention — `is_buyer_maker=True` ⇒ SELLER aggressive ⇒
    NEGATIVE delta.** ✅ CONFIRMED, canonical and un-inverted.
@@ -126,10 +129,12 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
    convention, gap-proof across reconnect)
    ([src/collectors/prices.py:97-116](src/collectors/prices.py#L97-L116)). Never invert.
 
-7. **Test baseline.** ⚠️ DRIFTED from the "254" figure in the audit brief. The suite
-   now stands at **438 passing** (`python -m pytest -q` → `438 passed`, run
-   2026-07-01). Record any regression against **438**, not 254. (254 was the
-   Session-7 count; the log in §13 shows growth to 438.)
+7. **Test baseline.** The suite stands at **714 passed, 1 skipped**
+   (`python -m pytest -q`, run 2026-12-15). Record any regression against **714**. The
+   one skip is `test_live_env_chat_id_is_deliverable`, which skips only when there is
+   no `.env` and no Telegram secret at all (fresh clone / CI); on a box with a `.env`
+   it runs and must pass. (History: 254 at Session 7, 438 at 2026-07-01, 686 at the
+   2026-07-03 brief-retry fix.)
 
 8. **`TELEGRAM_CHAT_ID` deliverability — ✅ RESOLVED & GUARDED (was flagged OPEN).**
    Re-measured 2026-07-01 (CRITICAL-tier fix pass): the earlier "75 characters" was a
@@ -145,8 +150,8 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
    cached on `app.state.telegram_ok`) — a bad id screams a multi-line ERROR banner at
    startup (loud but non-fatal per §2/§11), and `tests/test_telegram_chatid_regression.py`
    (`test_live_env_chat_id_is_deliverable`) fails CI if `.env` ever regresses.
-   **Residual (LOW, deferred to a later tier — AD6-7):** `telegram_ok` is not yet
-   surfaced on `/api/health`. **One manual step remains:** a real send (`python -m
+   The former AD6-7 residual is closed: `/api/health` carries `telegram_deliverable`
+   (and `discord_configured`), degrading on an explicit False. **One manual step remains:** a real send (`python -m
    src.outputs.telegram`) to confirm the bot is `/start`-ed (shape-valid ≠ delivered).
 
 ---
@@ -197,13 +202,15 @@ atlas/
 │
 ├── config/
 │   ├── settings.py            # loads .env, holds all thresholds & constants
-│   └── events_2026.py         # hardcoded FOMC/CPI/NFP/PCE fallback calendar
+│   ├── events_2026.py         # hardcoded FOMC/CPI/NFP/PCE fallback calendar
+│   └── events_2027.py         # 2027 fallback (official Fed/BLS/BEA dates)
 │
 ├── src/
 │   ├── collectors/
 │   │   ├── prices.py          # Module 2 — Binance WS: BTCUSDT + PAXGUSDT
 │   │   ├── calendar.py        # Module 1 — Forex Factory + fallback
-│   │   └── news.py            # Module 3 — RSS breaking-news scanner
+│   │   ├── news.py            # Module 3 — RSS breaking-news scanner
+│   │   └── macro.py           # optional DXY (Yahoo) + US10Y (FRED) enrichment
 │   │
 │   ├── engine/
 │   │   ├── session.py         # Module 4 — Dhaka session clock + quality
@@ -304,8 +311,9 @@ ELSE                                → CAUTIOUS
 | Economic calendar | faireconomy weekly JSON (Forex Factory data) | httpx fetch | 30 min |
 | Calendar fallback | `config/events_2026.py` | hardcoded | static |
 | Breaking news | 10 RSS feeds: CNBC, CNBC-Econ, MarketWatch, Reuters, Investing, Fed, ForexLive, Investing-Comm (commodities/gold), CoinDesk, Cointelegraph | poll | 2 min |
-| DXY (optional) | Yahoo Finance `DX-Y.NYB` | httpx | 5 min |
-| US10Y (optional) | FRED API (`DGS10`) | httpx | 15 min |
+| PAXG bid/ask (spread) | Binance WS (`bookTicker`, gold only) | websocket | real-time |
+| DXY (optional) | Yahoo Finance `DX-Y.NYB` | httpx (`src/collectors/macro.py`) | 5 min |
+| US10Y (optional) | FRED API (`DGS10`, needs free `FRED_API_KEY`) | httpx (`src/collectors/macro.py`) | 15 min |
 
 DXY and US10Y are **optional enrichment** — system must work without them.
 
@@ -465,6 +473,7 @@ At the end of each session, update the "Progress Log" below.
 | Discord SOURCES cell | ✅ done | The cockpit SOURCES row now shows the MIRROR channel, not just Telegram. New pure validators in `src/outputs/discord.py` mirroring the invariant-#8 Telegram guards: `is_valid_discord_webhook_url` (incoming-webhook shape — discord.com/discordapp.com/ptb./canary., snowflake id + token), `validate_discord_config`, `check_discord_config_loud` (ERROR banner, non-fatal per §2/§11). Wired as lifespan step 0 alongside the Telegram check (`app.state.discord_ok`); surfaced on `build_source_health` (`discord_configured` tri-state True/False/None) → dashboard `SourceHealth.jsx` DISCORD chip (CONFIGURED/MISCONFIGURED/UNCHECKED), and on `/api/health`, which **degrades on explicit False only** (same AD6-7 semantics as `telegram_deliverable` — §9 promises every alert on BOTH channels, so a dead mirror is a real loss; None/dev stays non-degrading). Dashboard rebuilt clean. `tests/test_discord_config.py` (16): shape accept/reject table, missing/malformed/valid reasons, loud-check no-raise, source_health tri-state + default, health ok-on-None/True + degraded-on-False (one existing exact-dict source_health test re-pinned). **Full suite 664 → 680 passed, 0 failures.** |
 | Breaking-news coverage gaps (GAP-1/2/3) | ✅ done | Closed the 3 `xfail` tripwires from the historical replay (Addendum-3 Finding C). **GAP-1** — `"airstrikes"` (plural) added to `TIER_1_KEYWORDS` + the geopolitical direction theme + `_TIER1_EVENT_GROUP`, so a real geo shock ("launches airstrikes on…") scores 4 and reads XAU-bullish. **GAP-2** — `"spot bitcoin etf"`/`"spot etf"` added to `TIER_1_KEYWORDS`, plus a verb-proximity rule in `infer_news_direction` (new `_ETF_APPROVE_VERBS`/`_ETF_DENY_VERBS`) so "SEC approves spot Bitcoin ETF" (non-adjacent verb) scores 4 AND reads BTC-bullish — denial verbs checked first so a rejection reads bearish, not approval. **GAP-3** — the hack direction theme gained `hacked`/`hacks`/`stolen`/`theft`/`heist`, so an exchange hack infers the §8 BTC↓/XAU↑ (flight to safety), not Mixed/Mixed. `xfail` markers removed (now real passing tests) + an ETF-denial mirror added. **Full suite 653 passed/3 xfailed → 657 passed, 0 xfailed, 0 failures.** All `test_scorer.py` exclusion/precedence guards still green (no false positives). |
 | Brief per-channel retry + delivery-gap notice | ✅ done | Root-caused the 2026-07-03 live incident (EC2): the 05:58 Morning Brief landed on Discord but not Telegram — the Telegram POST hit the full `TELEGRAM_TIMEOUT` (15s httpx timeout, empty-string exception in the log) and the A4 retry never fired because it only triggered on a TOTAL both-channel failure (`if tg_ok or dc_ok: break` — Discord's success suppressed Telegram's retries). **Fix 1 — per-channel retry:** new `_send_with_retry` helper; each channel independently retries up to `BRIEF_SEND_MAX_ATTEMPTS` (run concurrently via `asyncio.gather`), gated on its OWN structural config validity (Discord now gets the same invalid-creds single-attempt gate Telegram had, via `validate_discord_config`). **Fix 2 — delivery-gap notice:** when exactly one channel misses the brief after retries, pure `format_partial_brief_notice` (plain text, no HTML chars — parse-mode-safe on both channels) is pushed through the channel that DID work, and the alert-log record gains `partial: true` + `notice_sent` (additive fields). `tests/test_brief_robustness.py` rewritten to the per-channel contract: incident regression (Telegram down → full retry budget spent + notice on Discord), mirror direction, both-fail (no notice, honest record), invalid-creds single attempt per channel, pure notice tests. **Full suite 680 → 686 passed, 0 failures.** Ops finding from the same investigation (not code): the EC2 box runs ATLAS in tmux from `/home/ubuntu/Bots/ATLAS` while `atlas.service` (enabled, inactive) points at `/home/ubuntu/atlas` — a reboot would silently switch checkouts; consolidate. |
+| Gap-closing pass (2026-12-15) | ✅ done | Branch `claude/nifty-dirac-vugi9j`. **(1) 2027 fallback calendar** — the hardcoded list ended 2026-12-23 (M4 tripwire firing): new `config/events_2027.py` from the official Fed (revised 2026-11-12: Dec meeting → Nov 16-17; Oct 26-27 strategy-only, no decision → omitted), BLS (CPI/NFP) and BEA (PCE + GDP Advance, now same-day) schedules, DST-correct (US DST 2027: Mar 14 – Nov 7); PPI omitted (2027 dates unconfirmed); `calendar._HARDCODED_EVENTS` seeds both years; tripwire reads the merged list. **(2)** chat-id live guard skips only with no `.env` and no secrets. **(3) A7** — pre-event warning names every Tier-1 in the same slot (`simultaneous_tier1_events`; GDP+PCE collide under BEA's same-day release), all marked warned. **(6) Invariant #5** — PAXG `bookTicker` spread → `xau_liquidity` + `clamp_stance_for_xau_spread` + dashboard SPREAD cell. **(8) T4 follow-up** — STRONG/SHOCK post-release reads pushed once to Telegram + Discord (`check_and_send_event_reactions`, keyed `event_id|release time`, silent-seeded at boot) + HOT/COLD·level badge on the event timeline. **(7) DXY/US10Y** — new `src/collectors/macro.py` (pure parsers + `fresh_value` honesty gate → None once older than ~3 refresh cycles), primed at startup (15s cap), 5m/15m jobs on the shared scheduler; US10Y needs `FRED_API_KEY`. Not live-verifiable from the dev container (Yahoo/FRED/Binance hosts not allowlisted there) — verify on EC2. **(4)** Runbook §8b: one-checkout consolidation for the tmux-vs-systemd path split + outbound host list. Dashboard rebuilt. **Full suite 684 passed/2 failed → 714 passed, 1 skipped, 0 failures.** |
 
 ---
 
