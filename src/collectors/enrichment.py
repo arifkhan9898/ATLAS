@@ -3,6 +3,7 @@
 ONE place every AtlasState builder calls (api rebuild loop, morning brief, catch-up
 brief) so the dashboard and the alerts always see the same inputs:
   • btc["derivatives"] — funding / OI / long-short crowding (accuracy #4)
+  • xau["dxy_trend"]   — ~2h DXY change, gold's inverse driver (accuracy #6)
 Each block is fresh-gated by its collector (None when unavailable) and the snapshot
 dicts are COPIED, never mutated, so the collector's own state is untouched.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from src.collectors.derivatives import get_derivatives_snapshot
+from src.collectors.macro import get_dxy_trend
 
 
 def enrich_snapshots(btc_snap: dict, xau_snap: dict, now: datetime) -> tuple[dict, dict]:
@@ -18,4 +20,5 @@ def enrich_snapshots(btc_snap: dict, xau_snap: dict, now: datetime) -> tuple[dic
     btc = dict(btc_snap)
     xau = dict(xau_snap)
     btc["derivatives"] = get_derivatives_snapshot(now)
+    xau["dxy_trend"] = get_dxy_trend(now)
     return btc, xau

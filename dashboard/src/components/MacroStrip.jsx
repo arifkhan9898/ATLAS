@@ -11,7 +11,7 @@ import { C, QUALITY_COLOR, RISK_COLOR, fmt, fmtSigned } from "../theme.js";
 //                 Both series are tracked independently and session-anchored.
 //   SESSION     : session_quality      NEWS RISK : news_risk_level
 //   CONNECTION  : the live socket status (honesty, same as the banner)
-export default function MacroStrip({ dxy, us10y, macroAsOf, cvd, xauCvd, sessionQuality, newsRiskLevel, status, isStale }) {
+export default function MacroStrip({ dxy, us10y, macroAsOf, dxyTrend, cvd, xauCvd, sessionQuality, newsRiskLevel, status, isStale }) {
   let connColor = C.muted;
   let connText = "CONNECTING";
   if (status === "disconnected") {
@@ -32,7 +32,7 @@ export default function MacroStrip({ dxy, us10y, macroAsOf, cvd, xauCvd, session
   const xauCvdColor = typeof xauCvd === "number" ? (xauCvd >= 0 ? C.green : C.red) : C.muted;
 
   const items = [
-    { label: "DXY", title: macroAsOf?.dxy ? `as of ${macroAsOf.dxy}` : "unavailable", val: typeof dxy === "number" ? fmt(dxy) : "—", color: typeof dxy === "number" ? C.text : C.dim },
+    { label: "DXY", title: macroAsOf?.dxy ? `as of ${macroAsOf.dxy}${dxyTrend ? ` · ${dxyTrend.change_pct}% over ${dxyTrend.lookback_minutes}m (gold usually moves the other way)` : ""}` : "unavailable", val: typeof dxy === "number" ? `${fmt(dxy)}${dxyTrend && dxyTrend.label !== "FLAT" ? (dxyTrend.label === "UP" ? " ↑" : " ↓") : ""}` : "—", color: typeof dxy === "number" ? C.text : C.dim },
     { label: "US10Y", title: macroAsOf?.us10y ? `daily close ${macroAsOf.us10y}` : "unavailable (needs FRED_API_KEY)", val: typeof us10y === "number" ? `${fmt(us10y)}%` : "—", color: typeof us10y === "number" ? C.text : C.dim },
     { label: "BTC CVD", val: fmtSigned(cvd), color: cvdColor },
     { label: "XAU CVD", val: fmtSigned(xauCvd), color: xauCvdColor },

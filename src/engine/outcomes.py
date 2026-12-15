@@ -78,6 +78,7 @@ def build_prediction_record(state: dict, now: datetime) -> dict | None:
             "htf": _htf(xau),
             "flow_div": _div(xau),
             "liquidity": liquidity.get("status"),
+            "dxy": (xau.get("dxy_trend") or {}).get("label"),            # accuracy #6
             # accuracy #7: spot-gold session + the pre-suppression read, so the
             # suppressed closed-market signal can still be graded separately.
             "market_open": market.get("open", True),
@@ -224,6 +225,10 @@ def grade_records(
                 crowd = {"LONGS": "BULLISH", "SHORTS": "BEARISH"}.get(a0.get("crowding"))
                 row["crowding"] = (None if asset != "btc"
                                    else divergence_alignment(sign, crowd))
+                # gold vs the dollar: "with" = the call agrees with the INVERSE DXY move
+                inv = {"UP": "BEARISH", "DOWN": "BULLISH"}.get(a0.get("dxy"))
+                row["dxy"] = (None if asset != "xau"
+                              else divergence_alignment(sign, inv))
                 if sign is not None:
                     row["edge"] = sign * ret
                     row["result"] = classify(row["edge"], flat_pct[asset])
@@ -302,6 +307,8 @@ def summarize(rows: list[dict], bands: tuple, min_samples: int) -> dict:
                 "by_divergence": group(lambda r: r.get("divergence")),
                 # accuracy #4: calls WITH a crowded side ("with") should do worse
                 "by_crowding": group(lambda r: r.get("crowding")),
+                # accuracy #6: gold calls against the dollar ("with") should do better
+                "by_dxy": group(lambda r: r.get("dxy")),
                 "weekend": _stats([r for r in directional if r["weekend"]], min_samples),
                 "weekday": _stats([r for r in directional if not r["weekend"]], min_samples),
                 # Suppressed raw reads while spot gold was shut (XAU only) — evidence
@@ -353,6 +360,8 @@ def format_report(summary: dict, n_records: int, days: int) -> str:
                 lines.append(_fmt_stats(f"CVD div {align}", s))
             for align, s in block.get("by_crowding", {}).items():
                 lines.append(_fmt_stats(f"crowd {align}", s))
+            for align, s in block.get("by_dxy", {}).items():
+                lines.append(_fmt_stats(f"DXY {align}", s))
             lines.append(_fmt_stats("weekend", block["weekend"]))
             if block["closed_market_raw"]["n"]:
                 lines.append(_fmt_stats("spot closed (raw)", block["closed_market_raw"]))

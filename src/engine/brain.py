@@ -51,6 +51,7 @@ from config.settings import (
     CAUTION_MINUTES,
     CVD_MIN_MAGNITUDE_BY_SYMBOL,
     DERIV_CROWDED_FACTOR,
+    DXY_CONFLICT_FACTOR,
     DHAKA_TZ,
     FLOW_DIVERGENCE_FACTOR,
     HTF_COUNTER_TREND_FACTOR,
@@ -261,6 +262,20 @@ def compute_asset_bias(snapshot: dict, symbol: str | None = None) -> dict:
             extras.append(f"crowded {crowd.lower()}{detail}")
         else:
             extras.append(f"crowded {crowd.lower()} = squeeze fuel{detail}")
+    # Accuracy #6 — the dollar (gold snapshot only carries dxy_trend). Gold usually
+    # moves against the DXY: a gold lean in the SAME direction as a clear DXY move is
+    # fighting the dollar → DXY_CONFLICT_FACTOR; a lean the dollar confirms is named.
+    dxy = snapshot.get("dxy_trend") or {}
+    if dxy.get("label") in ("UP", "DOWN") and bias != _NEUTRAL:
+        arrow = "↑" if dxy["label"] == "UP" else "↓"
+        move = f"DXY {arrow}{abs(dxy.get('change_pct') or 0):.2f}%"
+        if (dxy["label"] == "UP") == (score > 0):
+            strength = round(strength * DXY_CONFLICT_FACTOR)
+            if strength < BIAS_NEUTRAL_BAND:
+                bias = _NEUTRAL
+            extras.append(f"fighting the dollar ({move})")
+        else:
+            extras.append(f"dollar confirms ({move})")
     levels = snapshot.get("levels") or {}
     if levels.get("context"):
         extras.append(levels["context"][0])

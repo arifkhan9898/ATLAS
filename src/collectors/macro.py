@@ -26,6 +26,9 @@ from config.settings import (
     DHAKA_TZ,
     DXY_MAX_AGE_MINUTES,
     DXY_REFRESH_MINUTES,
+    DXY_TREND_FLAT_PCT,
+    DXY_TREND_LOOKBACK_MINUTES,
+    DXY_TREND_MAX_LAG_MINUTES,
     DXY_URL,
     FRED_OBS_URL,
     FRED_SERIES_US10Y,
@@ -49,6 +52,60 @@ def parse_yahoo_chart(payload: object) -> float | None:
     except (KeyError, IndexError, TypeError, ValueError):
         return None
     return value if value > 0 else None
+
+
+def parse_yahoo_closes(payload: object) -> list[tuple[int, float]]:
+    """Yahoo v8 chart JSON → [(epoch seconds, close)] oldest→newest; [] if malformed.
+
+    Yahoo leaves ``null`` closes for bars with no print — those are skipped.
+    """
+    try:
+        result = payload["chart"]["result"][0]  # type: ignore[index]
+        stamps = result["timestamp"]
+        closes = result["indicators"]["quote"][0]["close"]
+    except (KeyError, IndexError, TypeError):
+        return []
+    out: list[tuple[int, float]] = []
+    for ts, close in zip(stamps or [], closes or []):
+        try:
+            if close is not None and float(close) > 0:
+                out.append((int(ts), float(close)))
+        except (TypeError, ValueError):
+            continue
+    out.sort()
+    return out
+
+
+def dxy_trend(
+    closes: list[tuple[int, float]],
+    now: datetime,
+    lookback_minutes: int = DXY_TREND_LOOKBACK_MINUTES,
+    flat_pct: float = DXY_TREND_FLAT_PCT,
+    max_lag_minutes: int = DXY_TREND_MAX_LAG_MINUTES,
+) -> dict | None:
+    """DXY % change over ``lookback_minutes`` → {change_pct, label UP/DOWN/FLAT}.
+
+    None when there is no recent print (newest close older than ``max_lag_minutes`` —
+    the dollar index is shut, a stale move is not a live signal) or not enough history.
+    """
+    if len(closes) < 2:
+        return None
+    last_ts, last = closes[-1]
+    if now.timestamp() - last_ts > max_lag_minutes * 60:
+        return None
+    target = last_ts - lookback_minutes * 60
+    base = None
+    for ts, close in closes:
+        if ts <= target:
+            base = close
+        else:
+            break
+    if base is None:
+        return None
+    change = (last - base) / base * 100.0
+    label = "FLAT" if abs(change) < flat_pct else ("UP" if change > 0 else "DOWN")
+    return {"change_pct": round(change, 3), "label": label,
+            "lookback_minutes": lookback_minutes}
 
 
 def parse_fred_observations(payload: object) -> tuple[float, str] | None:
@@ -85,7 +142,7 @@ def fresh_value(
 # LAYER B — fetch, cache, sync read
 # ═════════════════════════════════════════════════════════════════════════════
 _cache: dict[str, dict] = {
-    "dxy": {"value": None, "fetched_at": None, "as_of": None},
+    "dxy": {"value": None, "fetched_at": None, "as_of": None, "closes": []},
     "us10y": {"value": None, "fetched_at": None, "as_of": None},
 }
 
@@ -114,10 +171,12 @@ async def _get_json(url: str, params: dict | None = None) -> object | None:
 
 async def refresh_dxy() -> float | None:
     """Fetch DXY from Yahoo; cache on success. Returns the new value or None."""
-    value = parse_yahoo_chart(await _get_json(DXY_URL))
+    payload = await _get_json(DXY_URL)
+    value = parse_yahoo_chart(payload)
     if value is not None:
         now = _now_dhaka()
-        _cache["dxy"] = {"value": value, "fetched_at": now, "as_of": now.isoformat()}
+        _cache["dxy"] = {"value": value, "fetched_at": now, "as_of": now.isoformat(),
+                         "closes": parse_yahoo_closes(payload)}
     return value
 
 
@@ -154,6 +213,14 @@ def get_macro_snapshot(now: datetime) -> dict:
         "dxy_as_of": dxy["as_of"] if dxy_val is not None else None,
         "us10y_as_of": us10y["as_of"] if us10y_val is not None else None,
     }
+
+
+def get_dxy_trend(now: datetime) -> dict | None:
+    """Sync read: the DXY trend, only while the DXY fetch itself is fresh."""
+    dxy = _cache["dxy"]
+    if fresh_value(dxy["value"], dxy["fetched_at"], now, DXY_MAX_AGE_MINUTES) is None:
+        return None
+    return dxy_trend(dxy.get("closes") or [], now)
 
 
 def schedule_macro_refresh(scheduler):

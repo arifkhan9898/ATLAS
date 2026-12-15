@@ -228,3 +228,10 @@ def test_by_crowding_bucket_btc_only():
     a["btc"]["crowding"] = "LONGS"             # bullish call WITH crowded longs
     summ = oc.summarize(_grade([a, b]), ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
     assert summ["btc"]["60"]["by_crowding"]["with"]["misses"] == 1
+
+
+def test_by_dxy_bucket_xau_only():
+    a, b = rec(0, 100.0, xau_price=4000.0), rec(60, 100.0, xau_price=4040.0)
+    a["xau"].update(bias="BULLISH", strength=60, dxy="DOWN")   # gold up call, dollar falling
+    summ = oc.summarize(_grade([a, b]), ((20, 40), (40, 60), (60, 80), (80, 101)), 30)
+    assert summ["xau"]["60"]["by_dxy"]["with"]["hits"] == 1

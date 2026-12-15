@@ -290,6 +290,15 @@ MACRO_FETCH_TIMEOUT = 10.0       # seconds per HTTP call
 DXY_MAX_AGE_MINUTES = 3 * DXY_REFRESH_MINUTES
 US10Y_MAX_AGE_MINUTES = 3 * US10Y_REFRESH_MINUTES
 
+# ── DXY trend → gold bias (accuracy #6) ──────────────────────────────────────
+# Gold is priced in dollars and usually moves AGAINST the DXY. A gold lean in the SAME
+# direction as a clear DXY move is fighting the dollar → keeps DXY_CONFLICT_FACTOR of
+# its strength; a lean the dollar confirms is named, not inflated.
+DXY_TREND_LOOKBACK_MINUTES = 120   # change measured over the last ~2h of 5m closes
+DXY_TREND_FLAT_PCT = 0.10          # |change| below this = FLAT (no effect)
+DXY_TREND_MAX_LAG_MINUTES = 30     # newest close older than this (DXY shut) → no trend
+DXY_CONFLICT_FACTOR = 0.85
+
 # ── BTC derivatives positioning (accuracy #4) ────────────────────────────────
 # Binance USDⓈ-M futures public REST (free, no key; geo-blocked in the US like spot —
 # the EC2 box is in a non-US region). Polled; a value older than ~3 cycles reads None.
