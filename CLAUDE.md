@@ -45,7 +45,7 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
 ## DOMAIN INVARIANTS — NEVER VIOLATE
 
 > These are the load-bearing truths of ATLAS. Every one below was verified against
-> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **812
+> the codebase on **2026-07-01** and re-checked **2026-12-15** (test baseline **819
 > passing**, see item 7). A
 > `✅ CONFIRMED` invariant is currently true and must stay true. A `⚠️ DRIFTED` /
 > `⚠️ PARTIAL` invariant is where the stated rule and the code have diverged — treat
@@ -129,12 +129,12 @@ The core problem ATLAS solves is **indecision** — giving one clear stance
    convention, gap-proof across reconnect)
    ([src/collectors/prices.py:97-116](src/collectors/prices.py#L97-L116)). Never invert.
 
-7. **Test baseline.** The suite stands at **812 passed, 1 skipped**
-   (`python -m pytest -q`, run 2026-12-15). Record any regression against **812**. The
+7. **Test baseline.** The suite stands at **819 passed, 1 skipped**
+   (`python -m pytest -q`, run 2026-12-15). Record any regression against **819**. The
    one skip is `test_live_env_chat_id_is_deliverable`, which skips only when there is
    no `.env` and no Telegram secret at all (fresh clone / CI); on a box with a `.env`
    it runs and must pass. (History: 254 at Session 7, 438 at 2026-07-01, 686 at the
-   2026-07-03 brief-retry fix, 777 after accuracy #5, 787 after #4, 796 after #6, 802 after #8, 807 after #11.)
+   2026-07-03 brief-retry fix, 777 after accuracy #5, 787 after #4, 796 after #6, 802 after #8, 807 after #11, 812 after #12.)
 
 8. **`TELEGRAM_CHAT_ID` deliverability — ✅ RESOLVED & GUARDED (was flagged OPEN).**
    Re-measured 2026-07-01 (CRITICAL-tier fix pass): the earlier "75 characters" was a
@@ -219,6 +219,7 @@ atlas/
 │   │   ├── session.py         # Module 4 — Dhaka session clock + quality
 │   │   ├── scorer.py          # news impact scoring (1–5)
 │   │   ├── outcomes.py        # pure grading of logged predictions (accuracy)
+│   │   ├── news_calibration.py # pure grading of headline scores vs later moves
 │   │   ├── structure.py       # 1h/4h trend + key levels (PDH/PDL, Asia range)
 │   │   └── brain.py           # Module 5 — synthesizer → AtlasState
 │   │
@@ -227,6 +228,7 @@ atlas/
 │   │   ├── discord.py         # Module 7b — webhook alerts
 │   │   ├── outcome_log.py     # prediction log (data/outcomes) + /api/outcomes report
 │   │   ├── review.py          # 23:40 evening self-review digest (Telegram + Discord)
+│   │   ├── news_log.py        # scored-headline log + /api/news-calibration report
 │   │   └── api.py             # Module 6 — FastAPI + WebSocket server
 │   │
 │   └── main.py                # orchestrator — wires everything, runs scheduler
@@ -494,6 +496,7 @@ At the end of each session, update the "Progress Log" below.
 | PAXG peg check (accuracy #8) | ✅ done | XAU = PAXG is a load-bearing assumption (§2 rule 3) that nothing checked. New `src/collectors/gold_ref.py`: Yahoo `GC=F` 5m closes (same Yahoo client/parser as DXY) paired bar-for-bar with the collector's PAXG candles (new read-only `PriceCollector.closes`). Pure `premium_series` + `assess_peg`: futures sit at a drifting carry premium, so the test is RELATIVE — premium = mean of the last `PAXG_PEG_RECENT_BARS`=3 paired bars vs baseline = median of the earlier ones; \|deviation\| ≥ `PAXG_DEPEG_PCT`=0.5% → DEPEG; < `PAXG_PEG_MIN_SAMPLES`=24 → UNKNOWN; newest paired bar older than `GOLD_REF_MAX_LAG_MINUTES`=30 (futures shut) → None; cached read older than `GOLD_REF_MAX_AGE_MINUTES` → None. 5-min job on the shared scheduler + startup prime (15s cap). `enrich_snapshots` attaches `xau['peg']`. **Bias (brain, still pure):** DEPEG → gold lean keeps `PAXG_DEPEG_FACTOR`=0.6, reason leads with "PAXG off its gold peg"; api `add_depeg_alert` WARNING (spot open only). **Outcomes:** `xau.peg` recorded. **Dashboard:** PEG line (premium vs GC, normal, DE-PEGGED in red) on the XAU panel. Yahoo not reachable from the dev container — verify on EC2. +6 tests (`tests/test_paxg_peg.py`). **Full suite 796 → 802 passed, 1 skipped.** |
 | Path-to-AGGRESSIVE checklist (accuracy #11) | ✅ done | "Why am I only CAUTIOUS?" had no direct answer. Pure `api.build_aggressive_checklist(state)` runs AFTER every clamp (so it explains the FINAL stance) → `state['aggressive_checklist']` = 7 ticked items (session GREEN · no Tier-1 within 4h / news LOW · volatility ≤ `ATR_SPIKE_PERCENTILE` via the same `_desk_volatility` brain uses · a non-NEUTRAL bias > `BIAS_STRONG` · live data · no DANGER alert · no stand-down flag), each with a live detail, plus `met`/`total`/`all_met`, and `held_by` = the binding stance reason when everything is met but a post-brain guard (spread, XAU-only, divergence…) still holds CAUTIOUS. Advisory only — never moves the stance. **Dashboard:** new `AggressiveChecklist.jsx` chip row under the StanceBar (✓/✗, detail on hover, dims with the feed). +5 tests (`tests/test_aggressive_checklist.py`). **Full suite 802 → 807 passed, 1 skipped.** |
 | Evening review (accuracy #12) | ✅ done | ATLAS told the trader what to do but never how its calls went. New `src/outputs/review.py`: daily at `EVENING_REVIEW_HOUR:MINUTE` (23:40 Dhaka, NY Close) on the shared scheduler it grades TODAY's logged predictions (+1h and to-session-end hit rate + mean edge per asset, small-sample flagged), adds a rolling `EVENING_REVIEW_ROLLING_DAYS`=14 +1h line against the always-long baseline, the stance time share (pure `stance_share`), and today's alert counts by type with an undelivered warning (pure `alert_counts` over the alert log). Pure `format_evening_review` → Telegram HTML, Discord gets the plain-text mirror; the send is recorded as `EVENING_REVIEW` in the alert log; `send_evening_review` never raises. +5 tests (`tests/test_evening_review.py`). **Full suite 807 → 812 passed, 1 skipped.** |
+| News-score calibration (accuracy #10) | ✅ done | The 1–5 headline score and §8 direction table were never checked against price. **Record:** `news.poll_once` now logs every FRESH, non-seed headline scoring ≥ `NEWS_LOG_MIN_SCORE`=2 (score, tier, source, inferred BTC/XAU direction, theme, alert_eligible, seen_at) to `data/news_scored/YYYY-MM.jsonl` via `src/outputs/news_log.py` — failure-isolated, after the gate decision, never on the alert path. **Grade (pure `src/engine/news_calibration.py`):** prices come from the outcome log (nearest non-stale sample within `NEWS_CAL_MATCH_TOLERANCE_MINUTES`=5 of seen_at and of +30/+60m, `NEWS_CAL_HORIZONS`); per asset/horizon/score → mean \|move\| and `vs_base` (÷ the unconditional mean \|move\| of every window in the period — >1 means that score finds movers), plus hit rate / mean edge for bullish/bearish calls (outcome flat bands). **Read:** `GET /api/news-calibration?days=N` (1–90, off-loop) and `python -m src.outputs.news_log [days]`. Measurement only — scoring unchanged until the data argues for it. Test isolation via `conftest._isolate_news_log`. +7 tests (`tests/test_news_calibration.py`). **Full suite 812 → 819 passed, 1 skipped.** |
 
 ---
 

@@ -61,6 +61,8 @@ from src.outputs.alert_log import record_alert
 from src.outputs.discord import send_discord_alert
 from src.outputs.telegram import html_escape, send_telegram_message
 
+from src.outputs.news_log import record_headline  # noqa: E402 — accuracy #10
+
 logger = logging.getLogger(__name__)
 
 # Polite UA — some RSS hosts 403 the default httpx agent.
@@ -305,6 +307,8 @@ async def poll_once(first_pass: bool) -> list[dict]:
             continue  # stale headline (caught up on history) — seeded, never alerted
         if first_pass:
             continue  # SILENT SEED — poll one alerts on nothing
+        # Accuracy #10: log every fresh scored headline (measurement only, never raises).
+        record_headline(item)
         # Gate: score >= threshold AND a genuine directional edge on BTC or XAU. An
         # all-Mixed headline carries no tradeable lean → it is generic noise, which
         # §9 forbids ("alerts must be strategy-specific, never generic").

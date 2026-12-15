@@ -2,7 +2,7 @@
 import pytest
 
 from src.collectors import news
-from src.outputs import telegram
+from src.outputs import news_log, telegram
 
 
 @pytest.fixture(autouse=True)
@@ -26,3 +26,9 @@ def _reset_news_feed_backoff():
     news._reset_feed_backoff()
     yield
     news._reset_feed_backoff()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_news_log(tmp_path, monkeypatch):
+    """Scored-headline log (accuracy #10) → per-test tmp dir, never the real data/."""
+    monkeypatch.setattr(news_log, "NEWS_LOG_DIR", str(tmp_path / "news_scored"))

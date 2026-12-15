@@ -1316,6 +1316,14 @@ def create_app() -> FastAPI:
         days = max(1, min(90, days))
         return await asyncio.to_thread(build_outcome_report, _now_dhaka(), days)
 
+    @app.get("/api/news-calibration")
+    async def get_news_calibration(days: int = 30):
+        """News-score calibration (accuracy #10): price move after headlines, per score."""
+        from src.outputs.news_log import build_news_report
+
+        days = max(1, min(90, days))
+        return await asyncio.to_thread(build_news_report, _now_dhaka(), days)
+
     @app.get("/api/health")
     async def get_health(request: Request):
         """Operational truth: status, uptime, prices, calendar source, feed health."""

@@ -171,6 +171,16 @@ EVENING_REVIEW_HOUR = 23
 EVENING_REVIEW_MINUTE = 40
 EVENING_REVIEW_ROLLING_DAYS = 14   # the rolling-accuracy line under today's numbers
 
+# Accuracy #10 — news-score calibration. Every fresh headline scoring at least
+# NEWS_LOG_MIN_SCORE is logged; the report pairs it with the price samples in the
+# outcome log to see whether a 5 really moves price more than a 3, and whether the
+# inferred direction was right. Measurement only — scoring is not changed by it.
+NEWS_LOG_DIR = "data/news_scored"
+NEWS_LOG_MIN_SCORE = 2
+NEWS_CAL_HORIZONS = (30, 60)              # minutes after the headline was first seen
+NEWS_CAL_MATCH_TOLERANCE_MINUTES = 5      # nearest outcome-log sample within ± this
+NEWS_CAL_REPORT_DAYS = 30
+
 # ── Price collector (CLAUDE.md §6, Session 2 — prices.py) ────────────────────
 # Binance market-data plumbing. PAXGUSDT is the XAUUSD proxy (§2). All values are
 # named here so prices.py carries no magic numbers (§11).
