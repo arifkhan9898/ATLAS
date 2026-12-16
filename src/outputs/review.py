@@ -76,8 +76,12 @@ def build_evening_review_card(
     alerts: dict,
     n_records: int,
     rolling_days: int,
+    journal: dict | None = None,
 ) -> dict:
-    """The evening review as an ATLAS card (rendered for Telegram and Discord)."""
+    """The evening review as an ATLAS card (rendered for Telegram and Discord).
+
+    ``journal`` = journal_log.today_stats(): the trader's own trades today, shown
+    only when any were opened or closed (no empty section on a no-trade day)."""
     from src.outputs.message_design import STANCE_DOT, card
 
     try:
@@ -115,6 +119,19 @@ def build_evening_review_card(
     if alerts.get("_undelivered"):
         alert_lines.append(f"⚠️ {alerts['_undelivered']} alert(s) failed to deliver on every channel")
     sections.append(("🔔 ALERTS SENT", alert_lines))
+    if journal and (journal.get("opened") or journal.get("closed")):
+        from src.engine.journal import stats_text
+
+        s = journal.get("summary") or {}
+        jl = [f"Opened {journal.get('opened', 0)} · closed {len(journal.get('closed') or [])}"
+              f" · still open {journal.get('still_open', 0)}"]
+        if journal.get("closed"):
+            jl.append(stats_text(s.get("all")))
+            al = s.get("by_alignment") or {}
+            for key, label in (("with", "✅ With bias"), ("against", "⚠️ Against bias")):
+                if key in al:
+                    jl.append(f"{label}: {stats_text(al[key])}")
+        sections.append(("📒 YOUR TRADES TODAY", jl))
     return card(
         "🌙", "EVENING REVIEW", "info", headline,
         sections=sections,
@@ -163,7 +180,19 @@ def build_evening_review(now: datetime) -> dict:
     return build_evening_review_card(
         day, graded(today), graded(rolling), stance_share(today),
         alert_counts(read_alerts(), day), len(today), EVENING_REVIEW_ROLLING_DAYS,
+        journal=_journal_today(local),
     )
+
+
+def _journal_today(now: datetime) -> dict | None:
+    """Today's journal stats; None if the journal can't be read (never breaks the review)."""
+    try:
+        from src.outputs.journal_log import today_stats
+
+        return today_stats(now)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("evening review: journal unavailable (%r)", exc)
+        return None
 
 
 async def send_evening_review() -> bool:

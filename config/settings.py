@@ -171,6 +171,21 @@ EVENING_REVIEW_HOUR = 23
 EVENING_REVIEW_MINUTE = 40
 EVENING_REVIEW_ROLLING_DAYS = 14   # the rolling-accuracy line under today's numbers
 
+# ── Trade journal (src/engine/journal.py + src/outputs/journal_log.py) ──────
+# The trader's OWN trades, logged from Telegram (/long /short /close) or the API,
+# each stamped with what ATLAS said at entry, so the report can answer "do I do
+# better when I trade with ATLAS?". Append-only event log (open/close lines).
+JOURNAL_PATH = str(_PROJECT_ROOT / "data" / "journal" / "trades.jsonl")
+JOURNAL_REPORT_DAYS = 30
+JOURNAL_MIN_SAMPLES = 20        # buckets below this are flagged "small sample"
+JOURNAL_SCRATCH_PCT = 0.02      # |P&L| below this % counts as breakeven, not a win/loss
+# Telegram commands: long-poll getUpdates and answer ONLY the configured chat id.
+# Only ONE process may poll a bot — a second instance gets HTTP 409 and backs off.
+TELEGRAM_COMMANDS_ENABLED = True
+TELEGRAM_POLL_TIMEOUT = 25      # long-poll seconds (Telegram holds the request open)
+TELEGRAM_POLL_BACKOFF_MAX = 300  # cap on the retry delay after errors / 409 conflicts
+TELEGRAM_COMMAND_MAX_AGE_SECONDS = 300  # a command older than this (sent while ATLAS was down) is refused, not logged with today's context
+
 # Accuracy #10 — news-score calibration. Every fresh headline scoring at least
 # NEWS_LOG_MIN_SCORE is logged; the report pairs it with the price samples in the
 # outcome log to see whether a 5 really moves price more than a 3, and whether the

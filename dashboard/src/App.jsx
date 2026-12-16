@@ -11,6 +11,7 @@ import EventTimeline from "./components/EventTimeline.jsx";
 import AlertFeed from "./components/AlertFeed.jsx";
 import SourceHealth from "./components/SourceHealth.jsx";
 import AggressiveChecklist from "./components/AggressiveChecklist.jsx";
+import JournalPanel from "./components/JournalPanel.jsx";
 
 // Live Dhaka clock (display tz is always Asia/Dhaka — CLAUDE.md §2).
 function useDhakaTime() {
@@ -208,6 +209,11 @@ export default function App() {
               <AlertFeed alerts={state.active_alerts} />
             </div>
           </div>
+
+          {/* Trade journal — the trader's own trades vs ATLAS at entry. Not dimmed:
+              it reads the journal over HTTP, and its live P&L already refuses a
+              stale feed on its own. */}
+          <JournalPanel state={state} live={!dimmed} />
         </div>
       )}
 

@@ -263,5 +263,11 @@ ignores it when unreachable), `nfs.faireconomy.media` (calendar), the 10 RSS fee
   down, Telegram undeliverable). One dead RSS feed among ten is tolerated by design.
 - **Telegram silent** — run `venv/bin/python -m src.outputs.telegram` once; a 403
   means the bot is blocked/not-`/start`-ed for that chat id.
+- **Telegram commands (`/long`, `/status`…) don't answer / log shows `409 conflict`**
+  — only ONE process may poll a bot. Stop the other ATLAS (e.g. a copy still running
+  on your PC or in tmux) or set `TELEGRAM_COMMANDS_ENABLED = False` on one of them.
+  Commands are answered only from `TELEGRAM_CHAT_ID`; anything else is ignored.
+- **Trade journal** lives in `data/journal/trades.jsonl` (append-only, git-ignored).
+  Back it up with the rest of `data/` before moving boxes — it is your trade history.
 - **After `git pull` the dashboard looks stale** — hard-refresh the browser; the
   bundle under `/assets/` is content-hashed, the old one may be cached.

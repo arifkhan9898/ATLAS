@@ -45,6 +45,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config.settings import (
+    JOURNAL_REPORT_DAYS,
+    TELEGRAM_COMMANDS_ENABLED,
     ATR_SPIKE_PERCENTILE,
     BIAS_STRONG,
     BREAKING_STANDDOWN_MINUTES,
@@ -1065,6 +1067,18 @@ def _silence_benign_proactor_errors(loop, context) -> None:
     loop.default_exception_handler(context)
 
 
+def _journal_state(app: FastAPI) -> tuple[dict | None, bool]:
+    """(held AtlasState, fresh?) for the trade journal / Telegram /status. Fresh means
+    built within SERVED_STATE_MAX_AGE_SECONDS — the same honesty gate /api/state uses,
+    so a wedged rebuild loop is never stamped onto a trade as live context."""
+    holder = app.state.holder
+    state = holder.get()
+    if state is None:
+        return None, False
+    age = served_state_age_seconds(holder.last_set_at, _now_dhaka())
+    return state, age is not None and age <= SERVED_STATE_MAX_AGE_SECONDS
+
+
 async def _shutdown_lifespan(app: FastAPI) -> None:
     """Cancel background tasks, stop the scheduler + collector, await cancellations.
 
@@ -1223,6 +1237,11 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_rebuild_loop(app), name="atlas_rebuild")
         )
         logger.info("Background loops running — news monitor + rebuild heartbeat.")
+        if TELEGRAM_COMMANDS_ENABLED:
+            from src.outputs.telegram_commands import run_command_loop
+
+            app.state.background_tasks.append(asyncio.create_task(
+                run_command_loop(lambda: _journal_state(app)), name="atlas_tg_commands"))
     except BaseException:
         # Startup failed after tasks were created → tear them down, then re-raise so
         # uvicorn aborts cleanly (no dangling price WS task / scheduler).
@@ -1234,6 +1253,31 @@ async def lifespan(app: FastAPI):
     finally:
         # ── 10. Clean shutdown (cancel tasks, stop scheduler + collector). ──
         await _shutdown_lifespan(app)
+
+
+async def _json_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 — empty / malformed body → treat as {}
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _opt_float(value) -> float | None:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 else None
+
+
+def _journal_reply(ok: bool, reply: dict) -> JSONResponse:
+    """Journal action → JSON: the reply card as plain text (+ the card itself)."""
+    from src.outputs.message_design import to_plain
+
+    return JSONResponse(status_code=200 if ok else 400,
+                        content={"ok": ok, "message": to_plain(reply),
+                                 "headline": reply.get("headline")})
 
 
 def create_app() -> FastAPI:
@@ -1317,6 +1361,44 @@ def create_app() -> FastAPI:
         """
         days = max(1, min(90, days))
         return await asyncio.to_thread(build_outcome_report, _now_dhaka(), days)
+
+    @app.get("/api/journal")
+    async def get_journal(request: Request, days: int = JOURNAL_REPORT_DAYS):
+        """Trade journal report: your closed trades vs ATLAS's bias/stance + open trades."""
+        from src.outputs.journal_log import report_summary
+
+        days = max(1, min(365, days))
+        return await asyncio.to_thread(report_summary, _now_dhaka(), days)
+
+    @app.post("/api/journal/trades")
+    async def post_journal_open(request: Request):
+        """Log a trade: {asset, side, entry?, sl?, tp?, note?}. entry defaults to the
+        live ATLAS price (refused when stale)."""
+        from src.outputs.journal_log import open_trade
+
+        body = await _json_body(request)
+        state, fresh = _journal_state(request.app)
+        ok, reply = open_trade(str(body.get("asset", "")).lower(), str(body.get("side", "")).lower(),
+                               _opt_float(body.get("entry")), _opt_float(body.get("sl")),
+                               _opt_float(body.get("tp")), body.get("note") or None, state, fresh)
+        return _journal_reply(ok, reply)
+
+    @app.post("/api/journal/trades/{trade_id}/close")
+    async def post_journal_close(trade_id: int, request: Request):
+        """Close an open trade: {exit?, note?} (exit defaults to the live price)."""
+        from src.outputs.journal_log import close_trade
+
+        body = await _json_body(request)
+        state, fresh = _journal_state(request.app)
+        ok, reply = close_trade(trade_id, None, _opt_float(body.get("exit")),
+                                body.get("note") or None, state, fresh)
+        return _journal_reply(ok, reply)
+
+    @app.post("/api/journal/trades/{trade_id}/cancel")
+    async def post_journal_cancel(trade_id: int):
+        from src.outputs.journal_log import cancel_trade
+
+        return _journal_reply(*cancel_trade(trade_id))
 
     @app.get("/api/news-calibration")
     async def get_news_calibration(days: int = 30):

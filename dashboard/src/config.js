@@ -35,3 +35,15 @@ export const STALE_THRESHOLD_S = 65;
 // §5 standdown thresholds (minutes to next Tier 1) — drives the NewsRiskMeter rows.
 export const STANDDOWN_MINUTES = 30;
 export const CAUTION_MINUTES = 90;
+
+// HTTP base for the REST endpoints (trade journal). Same derivation as WS_URL:
+// dev servers talk to :8000, the one-command build is same-origin.
+function resolveApiBase() {
+  if (typeof window === "undefined" || !window.location) return "http://127.0.0.1:8000";
+  const { protocol, hostname, port } = window.location;
+  if (port === "5173" || port === "3000") return "http://127.0.0.1:8000";
+  return `${protocol}//${port ? `${hostname}:${port}` : hostname}`;
+}
+
+export const API_BASE = resolveApiBase();
+export const JOURNAL_REFRESH_MS = 60000;

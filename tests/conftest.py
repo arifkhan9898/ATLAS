@@ -32,3 +32,11 @@ def _reset_news_feed_backoff():
 def _isolate_news_log(tmp_path, monkeypatch):
     """Scored-headline log (accuracy #10) → per-test tmp dir, never the real data/."""
     monkeypatch.setattr(news_log, "NEWS_LOG_DIR", str(tmp_path / "news_scored"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_journal(tmp_path, monkeypatch):
+    """Trade journal → per-test tmp file, never the real data/journal."""
+    from src.outputs import journal_log
+
+    monkeypatch.setattr(journal_log, "JOURNAL_PATH", str(tmp_path / "journal" / "trades.jsonl"))
